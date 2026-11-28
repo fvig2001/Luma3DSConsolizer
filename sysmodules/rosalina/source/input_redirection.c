@@ -34,6 +34,9 @@
 #include "memory.h"
 #include "sleep.h"
 #include "sock_util.h"
+#include "luma_config.h"
+#include "csvc.h"
+#include "menus/miscellaneous.h"
 
 bool inputRedirectionEnabled = false;
 Handle inputRedirectionThreadStartedEvent;
@@ -54,6 +57,61 @@ static u32 hidData[] = { 0x00000FFF, 0x02000000, 0x007FF7FF, 0x00000000, 0x00000
 static u32 irData[] = { 0x80800081 }; // Default: C-Stick at the center, no buttons.
 
 int inputRedirectionStartResult;
+
+/* ------------------------------------------------------------------------------------------------
+   Motion (accelerometer + gyroscope) redirection
+
+   The hid module has a function (FUN_0010428c on 11.17.0-50) that reads one motion sensor over i2c::HID,
+   byte-swaps the 3 axes and stores them to an output buffer of 3 s16 (r5), which hid then publishes in
+   its shared memory rings. Its sensor type is at [r4+6] (2 = gyroscope, others = accelerometer).
+   Every path through that function ends with `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}`, at two
+   places. We hook both: our stub (motionCodePatchFunc, see input_redirection_hooks.s) overwrites the
+   output buffer with the redirected sample while motion packets keep arriving, so hid itself publishes
+   the data, with its own timestamps, indices and events.
+
+   Layout of motionData (read by the stub from the hid process):
+       +0  u32  active (0 = leave the real sensors alone)
+       +4  u32  reserved
+       +8  s16  accel[3]   in hid's output order: x, y, z
+       +16 s16  gyro[3]    in hid's output order: x (roll), z (yaw), y (pitch)
+   ------------------------------------------------------------------------------------------------ */
+
+#define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
+
+bool inputRedirectionMotionHookAvailable = false;
+
+static u32 CTR_ALIGN(8) motionData[6];
+static s16 *const motionAccel = (s16 *)&motionData[2];
+static s16 *const motionGyro = (s16 *)&motionData[4];
+static u64 motionLastRxTick = 0;
+
+static void Motion_Update(const u8 *data, u32 flags)
+{
+    if(flags & INPUT_REDIRECTION_MOTION_ACCEL_VALID)
+        memcpy(motionAccel, data, 6);
+
+    if(flags & INPUT_REDIRECTION_MOTION_GYRO_VALID)
+    {
+        s16 g[3];
+        memcpy(g, data + 6, 6);     // wire order: x(roll), y(pitch), z(yaw)
+        motionGyro[0] = g[0];       // hid order:  x(roll), z(yaw), y(pitch)
+        motionGyro[1] = g[2];
+        motionGyro[2] = g[1];
+    }
+
+    motionLastRxTick = svcGetSystemTick();
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: samples before the flag
+    motionData[0] = 1;
+}
+
+// Called every iteration of the receive loop
+static void Motion_Tick(void)
+{
+    if(motionData[0] != 0 && svcGetSystemTick() - motionLastRxTick > MOTION_TIMEOUT_TICKS)
+        motionData[0] = 0; // sender stopped sending motion: hand the sensors back to the hardware
+}
+
+
 
 void inputRedirectionThreadMain(void)
 {
@@ -114,7 +172,7 @@ void inputRedirectionThreadMain(void)
 
     u32 *irDataPhys = PA_FROM_VA_PTR(irData);
 
-    char buf[20];
+    char buf[INPUT_REDIRECTION_PACKET_MOTION_SIZE];
     u32 oldSpecialButtons = 0, specialButtons = 0;
     while(inputRedirectionEnabled && !preTerminationRequested)
     {
@@ -133,7 +191,7 @@ void inputRedirectionThreadMain(void)
         int pollres = socPoll(&pfd, 1, 10);
         if(pollres > 0 && (pfd.revents & POLLIN))
         {
-            int n = socRecvfrom(sock, buf, 20, 0, NULL, 0);
+            int n = socRecvfrom(sock, buf, sizeof(buf), 0, NULL, 0);
             if(n < 0)
                 break;
             else if(n < 12)
@@ -158,11 +216,21 @@ void inputRedirectionThreadMain(void)
                 if(!(oldSpecialButtons & 4) && (specialButtons & 4)) // POWER button held long
                     srvPublishToSubscriber(0x203, 0);
             }
+
+            if(n >= INPUT_REDIRECTION_PACKET_MOTION_SIZE)
+            {
+                u32 motionFlags;
+                memcpy(&motionFlags, buf + 32, 4);
+                Motion_Update((const u8 *)buf + 20, motionFlags);
+            }
         }
         else if(pollres < -10000)
             break;
+
+        Motion_Tick();
     }
 
+    motionData[0] = 0;
     inputRedirectionEnabled = false;
     struct linger linger;
     linger.l_onoff = 1;
@@ -176,6 +244,7 @@ void inputRedirectionThreadMain(void)
 
 void hidCodePatchFunc(void);
 void irCodePatchFunc(void);
+void motionCodePatchFunc(void);
 
 static Result InputRedirection_DoUndoIrPatches(Handle processHandle, bool doPatch)
 {
@@ -340,9 +409,26 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         0xE5A41080, // str  r1, [r4,#0x80]!
     };
 
+    // Prologue of the hid function reading one motion sensor over i2c::HID, and its two identical exits
+    static const u32 motionFuncPrologue[] = {
+        0xE92D4030, // stmdb sp!, {r4, r5, lr}
+        0xE1A04000, // mov   r4, r0
+        0xE5D00006, // ldrb  r0, [r0, #6]
+        0xE24DD00C, // sub   sp, sp, #0xc
+        0xE1A05001, // mov   r5, r1
+        0xE3500002, // cmp   r0, #2
+    };
+    static const u32 motionOrigExit[2] = {
+        0xE28DD00C, // add   sp, sp, #0xc
+        0xE8BD8030, // ldmia sp!, {r4, r5, pc}
+    };
+    static const u32 motionExitOffsets[2] = { 0x7C, 0xD4 }; // from the function start (accel/failure exit, gyro exit)
+
     static bool patchPrepared = false;
     static u32 *hidRegPatchOffsets[2];
     static u32 *hidPatchJumpLoc;
+    static u32 *motionHookLocs[2];
+    static bool motionHookFound = false;
 
     // Find offsets for required patches
     s64     startAddress, textTotalRoundedSize, rodataTotalRoundedSize, dataTotalRoundedSize;
@@ -385,6 +471,22 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         hidRegPatchOffsets[1] = off2;
         hidPatchJumpLoc = off3;
 
+        // Motion hook is optional: if hid differs from the known layout, buttons/touch still work
+        u32 *moff = (u32 *)memsearch((u8 *)0x00100000, &motionFuncPrologue, totalSize, sizeof(motionFuncPrologue));
+        if(moff != NULL)
+        {
+            bool ok = true;
+            for(u32 i = 0; i < 2; i++)
+            {
+                u32 *exitLoc = (u32 *)((u8 *)moff + motionExitOffsets[i]);
+                if(exitLoc[0] != motionOrigExit[0] || exitLoc[1] != motionOrigExit[1])
+                    ok = false;
+                motionHookLocs[i] = exitLoc;
+            }
+            motionHookFound = ok;
+        }
+        inputRedirectionMotionHookAvailable = motionHookFound;
+
         patchPrepared = true;
     }
 
@@ -404,15 +506,33 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
 
             *hidRegPatchOffsets[0] = *hidRegPatchOffsets[1] = hidDataPhys;
             memcpy(hidPatchJumpLoc, &hidHook, sizeof(hidHook));
+
+            if(motionHookFound)
+            {
+                u32 motionCodePhys = (u32)PA_FROM_VA_PTR(&motionCodePatchFunc);
+                *(u32 *)(motionCodePhys + 4) = (u32)PA_FROM_VA_PTR(motionData);
+                for(u32 i = 0; i < 2; i++)
+                {
+                    motionHookLocs[i][0] = 0xE51FF004; // ldr pc, [pc, #-4]
+                    motionHookLocs[i][1] = motionCodePhys;
+                }
+            }
         }
         else
         {
             memcpy(hidRegPatchOffsets[0], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidRegPatchOffsets[1], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidPatchJumpLoc, &hidOrigCode, sizeof(hidOrigCode));
+
+            if(motionHookFound)
+            {
+                for(u32 i = 0; i < 2; i++)
+                    memcpy(motionHookLocs[i], motionOrigExit, sizeof(motionOrigExit));
+            }
         }
     }
 
+    svcInvalidateEntireInstructionCache();
     svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, 0x00100000, totalSize);
     return res;
 }
@@ -477,4 +597,106 @@ cleanup:
     svcCloseHandle(hidProcHandle);
     svcCloseHandle(irProcHandle);
     return res;
+}
+
+
+Result InputRedirection_Start(void)
+{
+    static volatile int busy = 0;
+
+    if(inputRedirectionEnabled)
+        return 0;
+
+    if(__sync_lock_test_and_set(&busy, 1))
+        return -1; // another thread (menu / auto-start) is already starting it
+
+    Result res = InputRedirection_DoOrUndoPatches();
+    if(R_SUCCEEDED(res))
+    {
+        res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
+        if(R_SUCCEEDED(res))
+        {
+            inputRedirectionCreateThread();
+            res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, 10 * 1000 * 1000 * 1000LL);
+            if(res == 0)
+                res = (Result)inputRedirectionStartResult;
+
+            if(res != 0)
+            {
+                svcCloseHandle(inputRedirectionThreadStartedEvent);
+                inputRedirectionEnabled = false;
+                // The thread exits by itself on failure: reap its handle so retries don't leak
+                MyThread_Join(&inputRedirectionThread, 1000 * 1000 * 1000LL);
+                InputRedirection_DoOrUndoPatches();
+            }
+            inputRedirectionStartResult = 0;
+        }
+    }
+
+    if(res == 0)
+        miscellaneousMenu.items[2].title = "Stop InputRedirection";
+
+    __sync_lock_release(&busy);
+    return res;
+}
+
+#define AUTOSTART_MAX_TRIES     5
+#define AUTOSTART_POLL_NS       (2 * 1000 * 1000 * 1000LL)
+#define AUTOSTART_RETRY_NS      (3 * 1000 * 1000 * 1000LL)
+
+static MyThread inputRedirectionAutoStartThread;
+static u8 CTR_ALIGN(8) inputRedirectionAutoStartThreadStack[0x2000];
+
+MyThread *inputRedirectionAutoStartCreateThread(void)
+{
+    if(R_FAILED(MyThread_Create(&inputRedirectionAutoStartThread, inputRedirectionAutoStartThreadMain, inputRedirectionAutoStartThreadStack, sizeof(inputRedirectionAutoStartThreadStack), 0x30, CORE_SYSTEM)))
+        return NULL;
+    return &inputRedirectionAutoStartThread;
+}
+
+static bool autoStartShouldStop(void)
+{
+    return preTerminationRequested
+        || inputRedirectionEnabled
+        || !(lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION); // user turned the option off meanwhile
+}
+
+static bool autoStartSystemReady(void)
+{
+    s64 dummyInfo;
+    bool isN3DS = svcGetSystemInfo(&dummyInfo, 0x10001, 0) == 0;
+    bool registered = false;
+
+    if(R_FAILED(srvIsServiceRegistered(&registered, "soc:U")) || !registered)
+        return false;
+
+    if(isN3DS && (R_FAILED(srvIsServiceRegistered(&registered, "ir:rst")) || !registered))
+        return false;
+
+    return true;
+}
+
+void inputRedirectionAutoStartThreadMain(void)
+{
+    // 1) Wait until soc:U (and ir:rst on N3DS) exist and wifi is connected
+    while(!autoStartShouldStop())
+    {
+        if(autoStartSystemReady() && Wifi__IsConnected())
+            break;
+        svcSleepThread(AUTOSTART_POLL_NS);
+    }
+
+    if(autoStartShouldStop())
+        return;
+
+    svcSleepThread(1000 * 1000 * 1000LL); // let the connection get an IP address
+
+    // 2) Starting can fail (e.g. socket/IP not ready yet), so retry up to 5 times
+    for(u32 attempt = 0; attempt < AUTOSTART_MAX_TRIES && !autoStartShouldStop(); attempt++)
+    {
+        if(InputRedirection_Start() == 0)
+            return;
+
+        svcSleepThread(AUTOSTART_RETRY_NS);
+    }
 }

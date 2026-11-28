@@ -74,6 +74,7 @@ Menu miscellaneousMenu = {
         { "Nullify user time offset", METHOD, .method = &MiscellaneousMenu_NullifyUserTimeOffset },
         { "Dump DSP firmware", METHOD, .method = &MiscellaneousMenu_DumpDspFirm },
         { "Show temperature in Fahrenheit", METHOD, .method = &MiscellaneousMenu_ToggleTemperatureUnit },
+        { "Auto-start InputRedirection: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoInputRedirection },
         {},
     }
 };
@@ -86,6 +87,21 @@ void MiscellaneousMenu_UpdateTemperatureUnitEntry(void)
         miscellaneousMenu.items[6].title = "Show temperature in Celsius   ";
     else
         miscellaneousMenu.items[6].title = "Show temperature in Fahrenheit";
+}
+
+void MiscellaneousMenu_UpdateAutoInputRedirectionEntry(void)
+{
+    if (lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION)
+        miscellaneousMenu.items[7].title = "Auto-start InputRedirection: ON ";
+    else
+        miscellaneousMenu.items[7].title = "Auto-start InputRedirection: OFF";
+}
+
+void MiscellaneousMenu_ToggleAutoInputRedirection(void)
+{
+    // Stored in MCU, saved immediately
+    LumaConfig_SetMcuConfigFlags(MCUCFG_FLAG_AUTO_INPUT_REDIRECTION, lumaMcuConfig.flags ^ MCUCFG_FLAG_AUTO_INPUT_REDIRECTION);
+    MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
 }
 
 void MiscellaneousMenu_ToggleTemperatureUnit(void)
@@ -256,31 +272,10 @@ void MiscellaneousMenu_InputRedirection(void)
             Draw_DrawString(10, 30, COLOR_WHITE, "Starting InputRedirection...");
             if(!done)
             {
-                res = InputRedirection_DoOrUndoPatches();
-                if(R_SUCCEEDED(res))
-                {
-                    res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
-                    if(R_SUCCEEDED(res))
-                    {
-                        inputRedirectionCreateThread();
-                        res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, 10 * 1000 * 1000 * 1000LL);
-                        if(res == 0)
-                            res = (Result)inputRedirectionStartResult;
-
-                        if(res != 0)
-                        {
-                            svcCloseHandle(inputRedirectionThreadStartedEvent);
-                            InputRedirection_DoOrUndoPatches();
-                            inputRedirectionEnabled = false;
-                        }
-                        inputRedirectionStartResult = 0;
-                    }
-                }
+                res = InputRedirection_Start();
 
                 if(res != 0)
                     sprintf(buf, "Starting InputRedirection... failed (0x%08lx).", (u32)res);
-                else
-                    miscellaneousMenu.items[2].title = "Stop InputRedirection";
 
                 done = true;
             }
