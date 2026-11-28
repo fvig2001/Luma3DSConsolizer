@@ -33,6 +33,7 @@ extern bool inputRedirectionEnabled;
 extern Handle inputRedirectionThreadStartedEvent;
 
 extern int inputRedirectionStartResult;
+extern bool inputRedirectionMotionHookAvailable; ///< true if the hid motion hook was found and installed
 
 MyThread *inputRedirectionCreateThread(void);
 void inputRedirectionThreadMain(void);

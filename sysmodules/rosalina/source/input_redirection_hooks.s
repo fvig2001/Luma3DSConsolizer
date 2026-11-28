@@ -142,3 +142,40 @@ streq r0, [r4]              @ store it instead of the value read from i2c
 mov r0, #0                  @ For ir:user.
 ldmfd sp!, {r4-r5, pc}
 .pool
+
+@@@@@ Motion hook @@@@@
+@ Runs in place of `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}` at both exits of hid's motion sensor
+@ read function. r4 = sensor context ([r4+6] == 2 for gyroscope), r5 = output buffer (3x s16).
+@ motionData layout: +0 active bits (bit0 accel, bit1 gyro), +8 accel[3], +16 gyro[3]
+.global motionCodePatchFunc
+.type   motionCodePatchFunc, %function
+motionCodePatchFunc:
+    b       motion_skip_vars
+motion_data_addr:
+    .word   0                       @ filled in by Rosalina (physical address of motionData)
+
+motion_skip_vars:
+    ldr     r1, motion_data_addr
+    ldr     r0, [r1]                @ active bits: bit0 accel, bit1 gyro
+    ldrb    r2, [r4, #6]            @ sensor type
+    cmp     r2, #2
+    moveq   r3, #2                  @ gyroscope bit
+    movne   r3, #1                  @ accelerometer bit
+    tst     r0, r3
+    beq     motion_exit             @ this sensor isn't redirected: leave the real data
+
+    cmp     r2, #2
+    addeq   r1, r1, #16             @ gyroscope
+    addne   r1, r1, #8              @ accelerometer
+
+    ldrh    r0, [r1]
+    strh    r0, [r5]
+    ldrh    r0, [r1, #2]
+    strh    r0, [r5, #2]
+    ldrh    r0, [r1, #4]
+    strh    r0, [r5, #4]
+
+motion_exit:
+    add     sp, sp, #0xc            @ original exit code
+    ldmia   sp!, {r4, r5, pc}
+.pool
