@@ -267,11 +267,16 @@ int main(void)
     LumaConfig_LoadMcuConfig();
     ScreenFiltersMenu_LoadConfig();
     MiscellaneousMenu_UpdateTemperatureUnitEntry();
+    MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
 
     MyThread *menuThread = menuCreateThread();
     MyThread *taskRunnerThread = taskRunnerCreateThread();
     MyThread *errDispThread = errDispCreateThread();
     bootdiagCreateThread();
+
+    MyThread *irAutoStartThread = NULL;
+    if (lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION)
+        irAutoStartThread = inputRedirectionAutoStartCreateThread();
 
     if (R_FAILED(ServiceManager_Run(services, notifications, NULL)))
         svcBreak(USERBREAK_PANIC);
@@ -282,6 +287,7 @@ int main(void)
 
     MyThread_Join(taskRunnerThread, -1LL);
     MyThread_Join(errDispThread, -1LL);
+    MyThread_Join(irAutoStartThread, 1000 * 1000 * 1000LL);
 
     return 0;
 }

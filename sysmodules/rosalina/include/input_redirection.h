@@ -39,3 +39,25 @@ void inputRedirectionThreadMain(void);
 Result InputRedirection_Disable(s64 timeout);
 Result InputRedirection_DoOrUndoPatches(void);
 
+/// Starts input redirection (patches + socket thread). Safe to call from any thread.
+/// Returns 0 on success (or if already running).
+Result InputRedirection_Start(void);
+
+/// Thread that waits for wifi, then starts input redirection (up to 5 attempts).
+MyThread *inputRedirectionAutoStartCreateThread(void);
+void inputRedirectionAutoStartThreadMain(void);
+
+/**
+ * Wire format (UDP port 4950, little endian). Old 20-byte packets still work.
+ *   0  u32 hid pad        4  u32 touch        8  u32 circle pad
+ *   12 u32 c-stick/ZL/ZR  16 u32 special buttons (HOME/POWER)
+ *   -- optional motion extension (packet length >= 36) --
+ *   20 s16 accel x,y,z    26 s16 gyro x(roll), y(pitch), z(yaw)   (raw HID units)
+ *   32 u32 motion flags: bit0 = accel valid, bit1 = gyro valid
+ */
+#define INPUT_REDIRECTION_PACKET_BASE_SIZE    20
+#define INPUT_REDIRECTION_PACKET_MOTION_SIZE  36
+#define INPUT_REDIRECTION_MOTION_ACCEL_VALID  BIT(0)
+#define INPUT_REDIRECTION_MOTION_GYRO_VALID   BIT(1)
+
+

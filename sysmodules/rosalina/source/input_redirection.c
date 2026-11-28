@@ -34,6 +34,9 @@
 #include "memory.h"
 #include "sleep.h"
 #include "sock_util.h"
+#include "luma_config.h"
+#include "csvc.h"
+#include "menus/miscellaneous.h"
 
 bool inputRedirectionEnabled = false;
 Handle inputRedirectionThreadStartedEvent;
@@ -54,6 +57,171 @@ static u32 hidData[] = { 0x00000FFF, 0x02000000, 0x007FF7FF, 0x00000000, 0x00000
 static u32 irData[] = { 0x80800081 }; // Default: C-Stick at the center, no buttons.
 
 int inputRedirectionStartResult;
+
+/* ------------------------------------------------------------------------------------------------
+   Motion (accelerometer + gyroscope) redirection
+
+   Unlike buttons/touch/circle pad, there is no hook in the hid module for motion data. Instead we map
+   the page of the hid process that holds the HID shared memory into Rosalina and write sensor samples
+   into the accelerometer (+0x108) and gyroscope (+0x158) ring buffers ourselves, the same way the hid
+   module does (tick, previous tick, index, current entry, ring entries).
+
+   Injection only happens while the sender keeps sending motion packets; when they stop for a while,
+   we stop writing and the real sensors are used again.
+   ------------------------------------------------------------------------------------------------ */
+
+#define HIDSHM_ACCEL_OFF        0x108
+#define HIDSHM_GYRO_OFF         0x158
+#define HIDSHM_ACCEL_ENTRIES    8
+#define HIDSHM_GYRO_ENTRIES     32
+#define HIDSHM_RING_HDR         0x20    // ticks (2x8), index (+0x10), current entry (+0x18), ring (+0x20)
+#define HIDSHM_ENTRY_SIZE       6
+
+#define MOTION_WINDOW_VA        0x00300000  // must not collide with the 0x00100000 window used by the patches
+#define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
+
+static Handle motionHidProc = 0;
+static u8 *motionShm = NULL;
+static s16 motionAccel[3];          // x, y, z   (memory order)
+static s16 motionGyro[3];           // x, z, y   (memory order of libctru's angularRate: roll, yaw, pitch)
+static bool motionAccelValid = false, motionGyroValid = false;
+static u64 motionLastRxTick = 0;
+
+static bool Motion_LooksLikeHidShm(const u8 *p)
+{
+    // Every ring has a small "last written index", and the hid module has already written ticks by the time we run.
+    const u32 *w = (const u32 *)p;
+    u64 padTick = *(const u64 *)p;
+    return padTick != 0
+        && w[0x10 / 4] < 8                                   // pad index
+        && w[(0xA8 + 0x10) / 4] < 8                          // touch index
+        && w[(HIDSHM_ACCEL_OFF + 0x10) / 4] < HIDSHM_ACCEL_ENTRIES
+        && w[(HIDSHM_GYRO_OFF + 0x10) / 4] < HIDSHM_GYRO_ENTRIES;
+}
+
+static bool Motion_Map(void)
+{
+    if(motionShm != NULL)
+        return true;
+
+    if(motionHidProc == 0 && R_FAILED(OpenProcessByName("hid", &motionHidProc)))
+        return false;
+
+    // Look for a one-page SHARED region in hid that looks like the HID shared memory.
+    u32 addr = 0x00100000;
+    while(addr < 0x40000000)
+    {
+        MemInfo mi;
+        PageInfo pi;
+        if(R_FAILED(svcQueryProcessMemory(&mi, &pi, motionHidProc, addr)))
+            break;
+
+        if(mi.state == MEMSTATE_SHARED && mi.size >= 0x1000 && (mi.perm & MEMPERM_READ))
+        {
+            if(R_SUCCEEDED(svcMapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, motionHidProc, mi.base_addr, 0x1000, 0)))
+            {
+                if(Motion_LooksLikeHidShm((u8 *)MOTION_WINDOW_VA))
+                {
+                    motionShm = (u8 *)MOTION_WINDOW_VA;
+                    return true;
+                }
+                svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, 0x1000);
+            }
+        }
+
+        u32 next = mi.base_addr + mi.size;
+        if(next <= addr)
+            break;
+        addr = next;
+    }
+
+    return false;
+}
+
+static void Motion_Unmap(void)
+{
+    if(motionShm != NULL)
+    {
+        svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, 0x1000);
+        motionShm = NULL;
+    }
+    if(motionHidProc != 0)
+    {
+        svcCloseHandle(motionHidProc);
+        motionHidProc = 0;
+    }
+    motionAccelValid = motionGyroValid = false;
+}
+
+static void Motion_WriteRing(u32 sectionOff, u32 numEntries, const s16 sample[3])
+{
+    u8 *sec = motionShm + sectionOff;
+    vu32 *words = (vu32 *)sec;
+
+    u32 idx = words[4];                 // +0x10: index last written by hid
+    if(idx >= numEntries)
+        idx = 0;
+    idx = (idx + 1) % numEntries;
+
+    u64 now = svcGetSystemTick();
+    u64 prev = ((u64)words[1] << 32) | words[0];
+    if(now == prev)
+        now++; // libctru ignores the section if tick == previous tick
+
+    s16 *entry = (s16 *)(sec + HIDSHM_RING_HDR + idx * HIDSHM_ENTRY_SIZE);
+    s16 *cur = (s16 *)(sec + 0x18);
+    for(u32 i = 0; i < 3; i++)
+        entry[i] = cur[i] = sample[i];
+
+    words[2] = words[0]; words[3] = words[1];       // previous tick
+    words[0] = (u32)now; words[1] = (u32)(now >> 32);
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: data before index
+    words[4] = idx;
+}
+
+static void Motion_Update(const u8 *data, u32 flags)
+{
+    if(flags & INPUT_REDIRECTION_MOTION_ACCEL_VALID)
+    {
+        memcpy(motionAccel, data, 6);
+        motionAccelValid = true;
+    }
+    if(flags & INPUT_REDIRECTION_MOTION_GYRO_VALID)
+    {
+        s16 g[3];
+        memcpy(g, data + 6, 6);     // wire order: x(roll), y(pitch), z(yaw)
+        motionGyro[0] = g[0];       // memory order: x(roll), z(yaw), y(pitch)
+        motionGyro[1] = g[2];
+        motionGyro[2] = g[1];
+        motionGyroValid = true;
+    }
+    motionLastRxTick = svcGetSystemTick();
+}
+
+// Called every iteration of the receive loop (<= ~100Hz)
+static void Motion_Tick(void)
+{
+    if(!motionAccelValid && !motionGyroValid)
+        return;
+
+    u64 now = svcGetSystemTick();
+    if(now - motionLastRxTick > MOTION_TIMEOUT_TICKS)
+    {
+        // Sender went away/stopped sending motion: hand sensors back to the hardware
+        motionAccelValid = motionGyroValid = false;
+        return;
+    }
+
+    if(!Motion_Map())
+        return;
+
+    // Keep our sample on top of whatever the real sensor wrote: rewrite at the loop rate
+    if(motionAccelValid)
+        Motion_WriteRing(HIDSHM_ACCEL_OFF, HIDSHM_ACCEL_ENTRIES, motionAccel);
+    if(motionGyroValid)
+        Motion_WriteRing(HIDSHM_GYRO_OFF, HIDSHM_GYRO_ENTRIES, motionGyro);
+}
+
 
 void inputRedirectionThreadMain(void)
 {
@@ -114,7 +282,7 @@ void inputRedirectionThreadMain(void)
 
     u32 *irDataPhys = PA_FROM_VA_PTR(irData);
 
-    char buf[20];
+    char buf[INPUT_REDIRECTION_PACKET_MOTION_SIZE];
     u32 oldSpecialButtons = 0, specialButtons = 0;
     while(inputRedirectionEnabled && !preTerminationRequested)
     {
@@ -133,7 +301,7 @@ void inputRedirectionThreadMain(void)
         int pollres = socPoll(&pfd, 1, 10);
         if(pollres > 0 && (pfd.revents & POLLIN))
         {
-            int n = socRecvfrom(sock, buf, 20, 0, NULL, 0);
+            int n = socRecvfrom(sock, buf, sizeof(buf), 0, NULL, 0);
             if(n < 0)
                 break;
             else if(n < 12)
@@ -158,11 +326,21 @@ void inputRedirectionThreadMain(void)
                 if(!(oldSpecialButtons & 4) && (specialButtons & 4)) // POWER button held long
                     srvPublishToSubscriber(0x203, 0);
             }
+
+            if(n >= INPUT_REDIRECTION_PACKET_MOTION_SIZE)
+            {
+                u32 motionFlags;
+                memcpy(&motionFlags, buf + 32, 4);
+                Motion_Update((const u8 *)buf + 20, motionFlags);
+            }
         }
         else if(pollres < -10000)
             break;
+
+        Motion_Tick();
     }
 
+    Motion_Unmap();
     inputRedirectionEnabled = false;
     struct linger linger;
     linger.l_onoff = 1;
@@ -477,4 +655,106 @@ cleanup:
     svcCloseHandle(hidProcHandle);
     svcCloseHandle(irProcHandle);
     return res;
+}
+
+
+Result InputRedirection_Start(void)
+{
+    static volatile int busy = 0;
+
+    if(inputRedirectionEnabled)
+        return 0;
+
+    if(__sync_lock_test_and_set(&busy, 1))
+        return -1; // another thread (menu / auto-start) is already starting it
+
+    Result res = InputRedirection_DoOrUndoPatches();
+    if(R_SUCCEEDED(res))
+    {
+        res = svcCreateEvent(&inputRedirectionThreadStartedEvent, RESET_STICKY);
+        if(R_SUCCEEDED(res))
+        {
+            inputRedirectionCreateThread();
+            res = svcWaitSynchronization(inputRedirectionThreadStartedEvent, 10 * 1000 * 1000 * 1000LL);
+            if(res == 0)
+                res = (Result)inputRedirectionStartResult;
+
+            if(res != 0)
+            {
+                svcCloseHandle(inputRedirectionThreadStartedEvent);
+                inputRedirectionEnabled = false;
+                // The thread exits by itself on failure: reap its handle so retries don't leak
+                MyThread_Join(&inputRedirectionThread, 1000 * 1000 * 1000LL);
+                InputRedirection_DoOrUndoPatches();
+            }
+            inputRedirectionStartResult = 0;
+        }
+    }
+
+    if(res == 0)
+        miscellaneousMenu.items[2].title = "Stop InputRedirection";
+
+    __sync_lock_release(&busy);
+    return res;
+}
+
+#define AUTOSTART_MAX_TRIES     5
+#define AUTOSTART_POLL_NS       (2 * 1000 * 1000 * 1000LL)
+#define AUTOSTART_RETRY_NS      (3 * 1000 * 1000 * 1000LL)
+
+static MyThread inputRedirectionAutoStartThread;
+static u8 CTR_ALIGN(8) inputRedirectionAutoStartThreadStack[0x2000];
+
+MyThread *inputRedirectionAutoStartCreateThread(void)
+{
+    if(R_FAILED(MyThread_Create(&inputRedirectionAutoStartThread, inputRedirectionAutoStartThreadMain, inputRedirectionAutoStartThreadStack, sizeof(inputRedirectionAutoStartThreadStack), 0x30, CORE_SYSTEM)))
+        return NULL;
+    return &inputRedirectionAutoStartThread;
+}
+
+static bool autoStartShouldStop(void)
+{
+    return preTerminationRequested
+        || inputRedirectionEnabled
+        || !(lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION); // user turned the option off meanwhile
+}
+
+static bool autoStartSystemReady(void)
+{
+    s64 dummyInfo;
+    bool isN3DS = svcGetSystemInfo(&dummyInfo, 0x10001, 0) == 0;
+    bool registered = false;
+
+    if(R_FAILED(srvIsServiceRegistered(&registered, "soc:U")) || !registered)
+        return false;
+
+    if(isN3DS && (R_FAILED(srvIsServiceRegistered(&registered, "ir:rst")) || !registered))
+        return false;
+
+    return true;
+}
+
+void inputRedirectionAutoStartThreadMain(void)
+{
+    // 1) Wait until soc:U (and ir:rst on N3DS) exist and wifi is connected
+    while(!autoStartShouldStop())
+    {
+        if(autoStartSystemReady() && Wifi__IsConnected())
+            break;
+        svcSleepThread(AUTOSTART_POLL_NS);
+    }
+
+    if(autoStartShouldStop())
+        return;
+
+    svcSleepThread(1000 * 1000 * 1000LL); // let the connection get an IP address
+
+    // 2) Starting can fail (e.g. socket/IP not ready yet), so retry up to 5 times
+    for(u32 attempt = 0; attempt < AUTOSTART_MAX_TRIES && !autoStartShouldStop(); attempt++)
+    {
+        if(InputRedirection_Start() == 0)
+            return;
+
+        svcSleepThread(AUTOSTART_RETRY_NS);
+    }
 }

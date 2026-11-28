@@ -110,3 +110,17 @@ Luma3DS would not be what it is without the contributions and constructive feedb
 * Everyone who has contributed to the Luma3DS repository
 * Everyone who has assisted with troubleshooting end-users
 * Everyone who has provided constructive feedback to Luma3DS
+
+
+## Consolizer additions
+
+* **Auto-start InputRedirection**: Rosalina menu → Miscellaneous options → *Auto-start InputRedirection*. When ON (stored in the MCU config, persists across reboots), Rosalina waits for `soc:U` and a wifi connection, then starts InputRedirection, retrying up to 5 times.
+* **Motion data over InputRedirection** (UDP port 4950, little endian). Packets of 20 bytes behave exactly as before. A 36-byte packet appends:
+
+| Offset | Type | Meaning |
+|---|---|---|
+| 20 | s16[3] | accelerometer x, y, z (raw HID units) |
+| 26 | s16[3] | gyroscope x (roll), y (pitch), z (yaw) (raw HID units; the console uses 14.375 LSB per deg/s by default) |
+| 32 | u32 | flags: bit0 accel valid, bit1 gyro valid |
+
+  Motion is injected only while motion packets keep arriving (500 ms timeout), after which the real sensors are used again. **Experimental**: this writes into the HID shared memory, see the notes in `input_redirection.c`.
