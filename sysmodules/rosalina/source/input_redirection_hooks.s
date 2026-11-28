@@ -144,9 +144,13 @@ ldmfd sp!, {r4-r5, pc}
 .pool
 
 @@@@@ Motion hook @@@@@
-@ Runs in place of `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}` at both exits of hid's motion sensor
-@ read function. r4 = sensor context ([r4+6] == 2 for gyroscope), r5 = output buffer (3x s16).
-@ motionData layout: +0 active, +8 accel[3], +16 gyro[3]
+@ Runs in place of `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}` at both exits of the hid function that reads the
+@ gyroscope over i2c::HID (r5 = output buffer of 3x s16). The caller tests bit 31 of r0 (the i2c result) and
+@ throws the sample away when it is set, so:
+@  - when not redirecting, r0 must come out untouched (a failed real read must stay a failed read, otherwise the
+@    caller would publish the uninitialized buffer)
+@  - when redirecting, r0 is set to 0 so the redirected sample is used even if the real read failed
+@ motionData layout: +0 active bits (bit1 = gyro; bit0 = accel, not hooked yet), +8 accel[3], +16 gyro[3]
 .global motionCodePatchFunc
 .type   motionCodePatchFunc, %function
 motionCodePatchFunc:
@@ -156,21 +160,17 @@ motion_data_addr:
 
 motion_skip_vars:
     ldr     r1, motion_data_addr
-    ldr     r0, [r1]
-    cmp     r0, #0
-    beq     motion_exit             @ not redirecting: leave the real sensor data
+    ldr     r2, [r1]
+    tst     r2, #2                  @ gyroscope redirected?
+    beq     motion_exit             @ no: leave r0 and the real data alone
 
-    ldrb    r0, [r4, #6]
-    cmp     r0, #2
-    addeq   r1, r1, #16             @ gyroscope
-    addne   r1, r1, #8              @ accelerometer
-
-    ldrh    r0, [r1]
-    strh    r0, [r5]
-    ldrh    r0, [r1, #2]
-    strh    r0, [r5, #2]
-    ldrh    r0, [r1, #4]
-    strh    r0, [r5, #4]
+    ldrh    r2, [r1, #16]
+    strh    r2, [r5]
+    ldrh    r2, [r1, #18]
+    strh    r2, [r5, #2]
+    ldrh    r2, [r1, #20]
+    strh    r2, [r5, #4]
+    mov     r0, #0                  @ report success to the caller
 
 motion_exit:
     add     sp, sp, #0xc            @ original exit code

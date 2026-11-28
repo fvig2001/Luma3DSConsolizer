@@ -61,19 +61,23 @@ int inputRedirectionStartResult;
 /* ------------------------------------------------------------------------------------------------
    Motion (accelerometer + gyroscope) redirection
 
-   The hid module has a function (FUN_0010428c on 11.17.0-50) that reads one motion sensor over i2c::HID,
-   byte-swaps the 3 axes and stores them to an output buffer of 3 s16 (r5), which hid then publishes in
-   its shared memory rings. Its sensor type is at [r4+6] (2 = gyroscope, others = accelerometer).
+   The hid module has a function (FUN_0010428c on 11.17.0-50) that reads the gyroscope over i2c::HID,
+   normalizes the axes of the chip fitted in this console (byte swap, axis order, sign; [r4+6] selects the
+   chip variant) and stores 3 s16 to the output buffer in r1/r5. The caller then publishes that buffer in the
+   shared memory gyroscope ring, and skips it when the function's result (r0) is negative.
    Every path through that function ends with `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}`, at two
    places. We hook both: our stub (motionCodePatchFunc, see input_redirection_hooks.s) overwrites the
    output buffer with the redirected sample while motion packets keep arriving, so hid itself publishes
    the data, with its own timestamps, indices and events.
 
+   Only the gyroscope is hooked. Accelerometer samples are received and stored but not injected yet: the
+   accelerometer is read by a different hid function that still has to be found.
+
    Layout of motionData (read by the stub from the hid process):
        +0  u32  active (0 = leave the real sensors alone)
        +4  u32  reserved
        +8  s16  accel[3]   in hid's output order: x, y, z
-       +16 s16  gyro[3]    in hid's output order: x (roll), z (yaw), y (pitch)
+       +16 s16  gyro[3]    in hid's output order (the order of the shared memory ring entries): x (roll), z (yaw), y (pitch)
    ------------------------------------------------------------------------------------------------ */
 
 #define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
@@ -87,6 +91,10 @@ static u64 motionLastRxTick = 0;
 
 static void Motion_Update(const u8 *data, u32 flags)
 {
+    flags &= INPUT_REDIRECTION_MOTION_ACCEL_VALID | INPUT_REDIRECTION_MOTION_GYRO_VALID;
+    if(flags == 0)
+        return; // Nothing valid in this packet: don't (re)activate anything
+
     if(flags & INPUT_REDIRECTION_MOTION_ACCEL_VALID)
         memcpy(motionAccel, data, 6);
 
@@ -97,11 +105,15 @@ static void Motion_Update(const u8 *data, u32 flags)
         motionGyro[0] = g[0];       // hid order:  x(roll), z(yaw), y(pitch)
         motionGyro[1] = g[2];
         motionGyro[2] = g[1];
+        // hid's caller treats -32768 specially (cmn r2, #0x8000), so never send it
+        for(u32 i = 0; i < 3; i++)
+            if(motionGyro[i] == -32768)
+                motionGyro[i] = -32767;
     }
 
     motionLastRxTick = svcGetSystemTick();
-    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: samples before the flag
-    motionData[0] = 1;
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: samples before the flags
+    motionData[0] = flags; // a sensor missing from the latest packet goes back to the real hardware
 }
 
 // Called every iteration of the receive loop
