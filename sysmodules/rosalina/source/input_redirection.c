@@ -61,166 +61,56 @@ int inputRedirectionStartResult;
 /* ------------------------------------------------------------------------------------------------
    Motion (accelerometer + gyroscope) redirection
 
-   Unlike buttons/touch/circle pad, there is no hook in the hid module for motion data. Instead we map
-   the page of the hid process that holds the HID shared memory into Rosalina and write sensor samples
-   into the accelerometer (+0x108) and gyroscope (+0x158) ring buffers ourselves, the same way the hid
-   module does (tick, previous tick, index, current entry, ring entries).
+   The hid module has a function (FUN_0010428c on 11.17.0-50) that reads one motion sensor over i2c::HID,
+   byte-swaps the 3 axes and stores them to an output buffer of 3 s16 (r5), which hid then publishes in
+   its shared memory rings. Its sensor type is at [r4+6] (2 = gyroscope, others = accelerometer).
+   Every path through that function ends with `add sp, sp, #0xc ; ldmia sp!, {r4, r5, pc}`, at two
+   places. We hook both: our stub (motionCodePatchFunc, see input_redirection_hooks.s) overwrites the
+   output buffer with the redirected sample while motion packets keep arriving, so hid itself publishes
+   the data, with its own timestamps, indices and events.
 
-   Injection only happens while the sender keeps sending motion packets; when they stop for a while,
-   we stop writing and the real sensors are used again.
+   Layout of motionData (read by the stub from the hid process):
+       +0  u32  active (0 = leave the real sensors alone)
+       +4  u32  reserved
+       +8  s16  accel[3]   in hid's output order: x, y, z
+       +16 s16  gyro[3]    in hid's output order: x (roll), z (yaw), y (pitch)
    ------------------------------------------------------------------------------------------------ */
 
-#define HIDSHM_ACCEL_OFF        0x108
-#define HIDSHM_GYRO_OFF         0x158
-#define HIDSHM_ACCEL_ENTRIES    8
-#define HIDSHM_GYRO_ENTRIES     32
-#define HIDSHM_RING_HDR         0x20    // ticks (2x8), index (+0x10), current entry (+0x18), ring (+0x20)
-#define HIDSHM_ENTRY_SIZE       6
-
-#define MOTION_WINDOW_VA        0x00300000  // must not collide with the 0x00100000 window used by the patches
 #define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
 
-static Handle motionHidProc = 0;
-static u8 *motionShm = NULL;
-static s16 motionAccel[3];          // x, y, z   (memory order)
-static s16 motionGyro[3];           // x, z, y   (memory order of libctru's angularRate: roll, yaw, pitch)
-static bool motionAccelValid = false, motionGyroValid = false;
+bool inputRedirectionMotionHookAvailable = false;
+
+static u32 CTR_ALIGN(8) motionData[6];
+static s16 *const motionAccel = (s16 *)&motionData[2];
+static s16 *const motionGyro = (s16 *)&motionData[4];
 static u64 motionLastRxTick = 0;
-
-static bool Motion_LooksLikeHidShm(const u8 *p)
-{
-    // Every ring has a small "last written index", and the hid module has already written ticks by the time we run.
-    const u32 *w = (const u32 *)p;
-    u64 padTick = *(const u64 *)p;
-    return padTick != 0
-        && w[0x10 / 4] < 8                                   // pad index
-        && w[(0xA8 + 0x10) / 4] < 8                          // touch index
-        && w[(HIDSHM_ACCEL_OFF + 0x10) / 4] < HIDSHM_ACCEL_ENTRIES
-        && w[(HIDSHM_GYRO_OFF + 0x10) / 4] < HIDSHM_GYRO_ENTRIES;
-}
-
-static bool Motion_Map(void)
-{
-    if(motionShm != NULL)
-        return true;
-
-    if(motionHidProc == 0 && R_FAILED(OpenProcessByName("hid", &motionHidProc)))
-        return false;
-
-    // Look for a one-page SHARED region in hid that looks like the HID shared memory.
-    u32 addr = 0x00100000;
-    while(addr < 0x40000000)
-    {
-        MemInfo mi;
-        PageInfo pi;
-        if(R_FAILED(svcQueryProcessMemory(&mi, &pi, motionHidProc, addr)))
-            break;
-
-        if(mi.state == MEMSTATE_SHARED && mi.size >= 0x1000 && (mi.perm & MEMPERM_READ))
-        {
-            if(R_SUCCEEDED(svcMapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, motionHidProc, mi.base_addr, 0x1000, 0)))
-            {
-                if(Motion_LooksLikeHidShm((u8 *)MOTION_WINDOW_VA))
-                {
-                    motionShm = (u8 *)MOTION_WINDOW_VA;
-                    return true;
-                }
-                svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, 0x1000);
-            }
-        }
-
-        u32 next = mi.base_addr + mi.size;
-        if(next <= addr)
-            break;
-        addr = next;
-    }
-
-    return false;
-}
-
-static void Motion_Unmap(void)
-{
-    if(motionShm != NULL)
-    {
-        svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, MOTION_WINDOW_VA, 0x1000);
-        motionShm = NULL;
-    }
-    if(motionHidProc != 0)
-    {
-        svcCloseHandle(motionHidProc);
-        motionHidProc = 0;
-    }
-    motionAccelValid = motionGyroValid = false;
-}
-
-static void Motion_WriteRing(u32 sectionOff, u32 numEntries, const s16 sample[3])
-{
-    u8 *sec = motionShm + sectionOff;
-    vu32 *words = (vu32 *)sec;
-
-    u32 idx = words[4];                 // +0x10: index last written by hid
-    if(idx >= numEntries)
-        idx = 0;
-    idx = (idx + 1) % numEntries;
-
-    u64 now = svcGetSystemTick();
-    u64 prev = ((u64)words[1] << 32) | words[0];
-    if(now == prev)
-        now++; // libctru ignores the section if tick == previous tick
-
-    s16 *entry = (s16 *)(sec + HIDSHM_RING_HDR + idx * HIDSHM_ENTRY_SIZE);
-    s16 *cur = (s16 *)(sec + 0x18);
-    for(u32 i = 0; i < 3; i++)
-        entry[i] = cur[i] = sample[i];
-
-    words[2] = words[0]; words[3] = words[1];       // previous tick
-    words[0] = (u32)now; words[1] = (u32)(now >> 32);
-    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: data before index
-    words[4] = idx;
-}
 
 static void Motion_Update(const u8 *data, u32 flags)
 {
     if(flags & INPUT_REDIRECTION_MOTION_ACCEL_VALID)
-    {
         memcpy(motionAccel, data, 6);
-        motionAccelValid = true;
-    }
+
     if(flags & INPUT_REDIRECTION_MOTION_GYRO_VALID)
     {
         s16 g[3];
         memcpy(g, data + 6, 6);     // wire order: x(roll), y(pitch), z(yaw)
-        motionGyro[0] = g[0];       // memory order: x(roll), z(yaw), y(pitch)
+        motionGyro[0] = g[0];       // hid order:  x(roll), z(yaw), y(pitch)
         motionGyro[1] = g[2];
         motionGyro[2] = g[1];
-        motionGyroValid = true;
     }
+
     motionLastRxTick = svcGetSystemTick();
+    __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: samples before the flag
+    motionData[0] = 1;
 }
 
-// Called every iteration of the receive loop (<= ~100Hz)
+// Called every iteration of the receive loop
 static void Motion_Tick(void)
 {
-    if(!motionAccelValid && !motionGyroValid)
-        return;
-
-    u64 now = svcGetSystemTick();
-    if(now - motionLastRxTick > MOTION_TIMEOUT_TICKS)
-    {
-        // Sender went away/stopped sending motion: hand sensors back to the hardware
-        motionAccelValid = motionGyroValid = false;
-        return;
-    }
-
-    if(!Motion_Map())
-        return;
-
-    // Keep our sample on top of whatever the real sensor wrote: rewrite at the loop rate
-    if(motionAccelValid)
-        Motion_WriteRing(HIDSHM_ACCEL_OFF, HIDSHM_ACCEL_ENTRIES, motionAccel);
-    if(motionGyroValid)
-        Motion_WriteRing(HIDSHM_GYRO_OFF, HIDSHM_GYRO_ENTRIES, motionGyro);
+    if(motionData[0] != 0 && svcGetSystemTick() - motionLastRxTick > MOTION_TIMEOUT_TICKS)
+        motionData[0] = 0; // sender stopped sending motion: hand the sensors back to the hardware
 }
+
 
 
 void inputRedirectionThreadMain(void)
@@ -340,7 +230,7 @@ void inputRedirectionThreadMain(void)
         Motion_Tick();
     }
 
-    Motion_Unmap();
+    motionData[0] = 0;
     inputRedirectionEnabled = false;
     struct linger linger;
     linger.l_onoff = 1;
@@ -354,6 +244,7 @@ void inputRedirectionThreadMain(void)
 
 void hidCodePatchFunc(void);
 void irCodePatchFunc(void);
+void motionCodePatchFunc(void);
 
 static Result InputRedirection_DoUndoIrPatches(Handle processHandle, bool doPatch)
 {
@@ -518,9 +409,26 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         0xE5A41080, // str  r1, [r4,#0x80]!
     };
 
+    // Prologue of the hid function reading one motion sensor over i2c::HID, and its two identical exits
+    static const u32 motionFuncPrologue[] = {
+        0xE92D4030, // stmdb sp!, {r4, r5, lr}
+        0xE1A04000, // mov   r4, r0
+        0xE5D00006, // ldrb  r0, [r0, #6]
+        0xE24DD00C, // sub   sp, sp, #0xc
+        0xE1A05001, // mov   r5, r1
+        0xE3500002, // cmp   r0, #2
+    };
+    static const u32 motionOrigExit[2] = {
+        0xE28DD00C, // add   sp, sp, #0xc
+        0xE8BD8030, // ldmia sp!, {r4, r5, pc}
+    };
+    static const u32 motionExitOffsets[2] = { 0x7C, 0xD4 }; // from the function start (accel/failure exit, gyro exit)
+
     static bool patchPrepared = false;
     static u32 *hidRegPatchOffsets[2];
     static u32 *hidPatchJumpLoc;
+    static u32 *motionHookLocs[2];
+    static bool motionHookFound = false;
 
     // Find offsets for required patches
     s64     startAddress, textTotalRoundedSize, rodataTotalRoundedSize, dataTotalRoundedSize;
@@ -563,6 +471,22 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         hidRegPatchOffsets[1] = off2;
         hidPatchJumpLoc = off3;
 
+        // Motion hook is optional: if hid differs from the known layout, buttons/touch still work
+        u32 *moff = (u32 *)memsearch((u8 *)0x00100000, &motionFuncPrologue, totalSize, sizeof(motionFuncPrologue));
+        if(moff != NULL)
+        {
+            bool ok = true;
+            for(u32 i = 0; i < 2; i++)
+            {
+                u32 *exitLoc = (u32 *)((u8 *)moff + motionExitOffsets[i]);
+                if(exitLoc[0] != motionOrigExit[0] || exitLoc[1] != motionOrigExit[1])
+                    ok = false;
+                motionHookLocs[i] = exitLoc;
+            }
+            motionHookFound = ok;
+        }
+        inputRedirectionMotionHookAvailable = motionHookFound;
+
         patchPrepared = true;
     }
 
@@ -582,15 +506,33 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
 
             *hidRegPatchOffsets[0] = *hidRegPatchOffsets[1] = hidDataPhys;
             memcpy(hidPatchJumpLoc, &hidHook, sizeof(hidHook));
+
+            if(motionHookFound)
+            {
+                u32 motionCodePhys = (u32)PA_FROM_VA_PTR(&motionCodePatchFunc);
+                *(u32 *)(motionCodePhys + 4) = (u32)PA_FROM_VA_PTR(motionData);
+                for(u32 i = 0; i < 2; i++)
+                {
+                    motionHookLocs[i][0] = 0xE51FF004; // ldr pc, [pc, #-4]
+                    motionHookLocs[i][1] = motionCodePhys;
+                }
+            }
         }
         else
         {
             memcpy(hidRegPatchOffsets[0], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidRegPatchOffsets[1], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidPatchJumpLoc, &hidOrigCode, sizeof(hidOrigCode));
+
+            if(motionHookFound)
+            {
+                for(u32 i = 0; i < 2; i++)
+                    memcpy(motionHookLocs[i], motionOrigExit, sizeof(motionOrigExit));
+            }
         }
     }
 
+    svcInvalidateEntireInstructionCache();
     svcUnmapProcessMemoryEx(CUR_PROCESS_HANDLE, 0x00100000, totalSize);
     return res;
 }
