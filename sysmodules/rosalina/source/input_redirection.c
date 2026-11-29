@@ -78,6 +78,8 @@ int inputRedirectionStartResult;
    Layout of motionData (read by the stub from the hid process):
        +0  u32  active (0 = leave the real sensors alone)
        +4  u32  reserved
+       +24 u32  accel hook calls (counter, written by the hook)
+       +28 u32  gyro hook calls (counter, written by the hook)
        +8  s16  accel[3]   in hid's output order: x, y, z
        +16 s16  gyro[3]    in hid's output order (the order of the shared memory ring entries): x (roll), z (yaw), y (pitch)
    ------------------------------------------------------------------------------------------------ */
@@ -85,9 +87,13 @@ int inputRedirectionStartResult;
 #define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
 
 bool inputRedirectionMotionHookAvailable = false;      // gyroscope
-bool inputRedirectionAccelHookAvailable = false;       // accelerometer
+bool inputRedirectionAccelHookAvailable = false;       // accelerometer (ring writer)
+bool inputRedirectionAccelCallerHookAvailable = false; // accelerometer (caller of the ring writer)
 
-static u32 CTR_ALIGN(8) motionData[6];
+// Words 6-11 are diagnostics written by the hooks: [6]/[7] samples replaced (accel/gyro), [8]/[9] times the accel/gyro
+// stub was entered at all, [10] sample count of the last accel call, [11] the active word the accel stub last saw.
+// [12]/[13]: same for the second accelerometer hook (in the caller of the ring writer).
+static u32 CTR_ALIGN(8) motionData[16];
 static s16 *const motionAccel = (s16 *)&motionData[2];
 static s16 *const motionGyro = (s16 *)&motionData[4];
 static u64 motionLastRxTick = 0;
@@ -117,6 +123,18 @@ static void Motion_Update(const u8 *data, u32 flags)
     motionLastRxTick = svcGetSystemTick();
     __asm__ volatile("mcr p15, 0, %0, c7, c10, 5" :: "r"(0) : "memory"); // DMB: samples before the flags
     motionData[0] = flags; // a sensor missing from the latest packet goes back to the real hardware
+}
+
+void InputRedirection_GetMotionDiagnostics(u32 out[8])
+{
+    out[6] = motionData[12]; // accel caller hook entered
+    out[7] = motionData[13]; // accel caller hook replaced samples
+    out[0] = motionData[7];  // gyro samples replaced
+    out[1] = motionData[6];  // accel samples replaced
+    out[2] = motionData[9];  // gyro stub entered
+    out[3] = motionData[8];  // accel stub entered
+    out[4] = motionData[10]; // sample count of the last accel call
+    out[5] = motionData[11]; // active word seen by the last accel call
 }
 
 // Called every iteration of the receive loop
@@ -261,6 +279,7 @@ void hidCodePatchFunc(void);
 void irCodePatchFunc(void);
 void motionCodePatchFunc(void);
 void motionAccelCodePatchFunc(void);
+void motionAccelCallerCodePatchFunc(void);
 
 static Result InputRedirection_DoUndoIrPatches(Handle processHandle, bool doPatch)
 {
@@ -458,6 +477,24 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
     };
     static const u32 accelRingWrapInsn = 0xE3540007; // cmp r4, #7 (at +0x20): 8 entries ring
 
+    // Accelerometer, second hook: the function that reads the sensor (FUN_00105db8) builds the final sample at
+    // [sp+0x18] (calibrated, axes reordered), calls the ring writer with it, then stores the raw sample at [sp] in the
+    // "latest value" fields. We replace `ldr r0, [r4, #0x24] ; bl ringWriter` (right before the call) by a jump to a
+    // stub that overwrites both samples, then does the displaced work and calls the ring writer.
+    static const u32 accelCallerPattern[] = {
+        0xE1DD00B8, // ldrh  r0, [sp, #8]
+        0xE3A02001, // mov   r2, #1
+        0xE28D1018, // add   r1, sp, #0x18
+        0xE2600000, // rsb   r0, r0, #0
+        0xE1CD01B8, // strh  r0, [sp, #0x18]
+        0xE1DD00BC, // ldrh  r0, [sp, #0xc]
+        0xE1CD01BA, // strh  r0, [sp, #0x1a]
+        0xE1DD00BA, // ldrh  r0, [sp, #0xa]
+        0xE2600000, // rsb   r0, r0, #0
+        0xE1CD01BC, // strh  r0, [sp, #0x1c]
+    };
+    static const u32 accelCallerLoadInsn = 0xE5940024; // ldr r0, [r4, #0x24] (word 10, then word 11 is the bl)
+
     static bool patchPrepared = false;
     static u32 *hidRegPatchOffsets[2];
     static u32 *hidPatchJumpLoc;
@@ -465,6 +502,9 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
     static bool motionHookFound = false;
     static u32 *accelHookLoc = NULL;
     static bool accelHookFound = false;
+    static u32 *accelCallerLoc = NULL;
+    static u32 accelCallerOrig[2];
+    static bool accelCallerFound = false;
 
     // Find offsets for required patches
     s64     startAddress, textTotalRoundedSize, rodataTotalRoundedSize, dataTotalRoundedSize;
@@ -523,13 +563,38 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         }
         inputRedirectionMotionHookAvailable = motionHookFound;
 
-        u32 *aoff = (u32 *)memsearch((u8 *)0x00100000, &accelFuncPrologue, totalSize, sizeof(accelFuncPrologue));
-        if(aoff != NULL && aoff[8] == accelRingWrapInsn)
+        // The gyroscope ring writer (32 entries) has the very same prologue as this one, and may come first in
+        // the code: keep searching until the one with the 8 entries ring is found.
+        u8 *accelSearchPos = (u8 *)0x00100000;
+        u32 accelSearchSize = totalSize;
+        while(accelSearchSize >= sizeof(accelFuncPrologue))
         {
-            accelHookLoc = aoff;
-            accelHookFound = true;
+            u32 *aoff = (u32 *)memsearch(accelSearchPos, &accelFuncPrologue, accelSearchSize, sizeof(accelFuncPrologue));
+            if(aoff == NULL)
+                break;
+
+            if(aoff[8] == accelRingWrapInsn)
+            {
+                accelHookLoc = aoff;
+                accelHookFound = true;
+                break;
+            }
+
+            u8 *next = (u8 *)aoff + 4;
+            accelSearchSize -= (u32)(next - accelSearchPos);
+            accelSearchPos = next;
         }
         inputRedirectionAccelHookAvailable = accelHookFound;
+
+        u32 *coff = (u32 *)memsearch((u8 *)0x00100000, &accelCallerPattern, totalSize, sizeof(accelCallerPattern));
+        if(coff != NULL && coff[10] == accelCallerLoadInsn && (coff[11] & 0xFF000000) == 0xEB000000) // ldr r0 ; bl
+        {
+            accelCallerLoc = coff + 10;
+            accelCallerOrig[0] = coff[10];
+            accelCallerOrig[1] = coff[11];
+            accelCallerFound = true;
+        }
+        inputRedirectionAccelCallerHookAvailable = accelCallerFound;
 
         patchPrepared = true;
     }
@@ -570,6 +635,16 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
                 accelHookLoc[0] = 0xE51FF004; // ldr pc, [pc, #-4]
                 accelHookLoc[1] = accelCodePhys;
             }
+
+            if(accelCallerFound)
+            {
+                u32 callerCodePhys = (u32)PA_FROM_VA_PTR(&motionAccelCallerCodePatchFunc);
+                *(u32 *)(callerCodePhys + 4) = (u32)PA_FROM_VA_PTR(motionData);
+                *(u32 *)(callerCodePhys + 8) = (u32)accelCallerLoc + 8;                 // after the bl
+                *(u32 *)(callerCodePhys + 12) = (u32)decodeArmBranch(accelCallerLoc + 1); // the ring writer (the bl is still in place here)
+                accelCallerLoc[0] = 0xE51FF004; // ldr pc, [pc, #-4]
+                accelCallerLoc[1] = callerCodePhys;
+            }
         }
         else
         {
@@ -585,6 +660,9 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
 
             if(accelHookFound)
                 memcpy(accelHookLoc, accelOrigEntry, sizeof(accelOrigEntry));
+
+            if(accelCallerFound)
+                memcpy(accelCallerLoc, accelCallerOrig, sizeof(accelCallerOrig));
         }
     }
 
@@ -665,6 +743,9 @@ Result InputRedirection_Start(void)
 
     if(__sync_lock_test_and_set(&busy, 1))
         return -1; // another thread (menu / auto-start) is already starting it
+
+    for(u32 i = 6; i < 16; i++)
+        motionData[i] = 0;
 
     Result res = InputRedirection_DoOrUndoPatches();
     if(R_SUCCEEDED(res))

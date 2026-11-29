@@ -33,7 +33,15 @@ extern bool inputRedirectionEnabled;
 extern Handle inputRedirectionThreadStartedEvent;
 
 extern int inputRedirectionStartResult;
-extern bool inputRedirectionMotionHookAvailable; ///< true if the hid motion hook was found and installed
+extern bool inputRedirectionMotionHookAvailable; ///< true if the hid gyroscope hook was found and installed
+extern bool inputRedirectionAccelHookAvailable;  ///< true if the hid accelerometer ring writer hook was found and installed
+extern bool inputRedirectionAccelCallerHookAvailable; ///< same for the hook in the function that reads the accelerometer
+
+/// Counters written by the gyroscope/accelerometer hooks since InputRedirection was started (diagnostics):
+/// out = { gyro samples replaced, accel samples replaced, gyro stub entered, accel stub entered,
+///         sample count of the last accel call, active word seen by the last accel call,
+///         accel caller hook entered, accel caller hook samples replaced }
+void InputRedirection_GetMotionDiagnostics(u32 out[8]);
 
 MyThread *inputRedirectionCreateThread(void);
 void inputRedirectionThreadMain(void);
