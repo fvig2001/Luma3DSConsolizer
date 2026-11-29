@@ -70,8 +70,10 @@ int inputRedirectionStartResult;
    output buffer with the redirected sample while motion packets keep arriving, so hid itself publishes
    the data, with its own timestamps, indices and events.
 
-   Only the gyroscope is hooked. Accelerometer samples are received and stored but not injected yet: the
-   accelerometer is read by a different hid function that still has to be found.
+   The accelerometer goes through a different function (FUN_00106f58): it receives the samples read from the
+   sensor (r1 = array of 3 s16 each, r2 = number of samples) and writes them into the accelerometer ring (8
+   entries). We hook its entry, replace the samples with the redirected one, then run the displaced
+   instructions and continue (motionAccelCodePatchFunc).
 
    Layout of motionData (read by the stub from the hid process):
        +0  u32  active (0 = leave the real sensors alone)
@@ -82,7 +84,8 @@ int inputRedirectionStartResult;
 
 #define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
 
-bool inputRedirectionMotionHookAvailable = false;
+bool inputRedirectionMotionHookAvailable = false;      // gyroscope
+bool inputRedirectionAccelHookAvailable = false;       // accelerometer
 
 static u32 CTR_ALIGN(8) motionData[6];
 static s16 *const motionAccel = (s16 *)&motionData[2];
@@ -257,6 +260,7 @@ void inputRedirectionThreadMain(void)
 void hidCodePatchFunc(void);
 void irCodePatchFunc(void);
 void motionCodePatchFunc(void);
+void motionAccelCodePatchFunc(void);
 
 static Result InputRedirection_DoUndoIrPatches(Handle processHandle, bool doPatch)
 {
@@ -434,13 +438,33 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         0xE28DD00C, // add   sp, sp, #0xc
         0xE8BD8030, // ldmia sp!, {r4, r5, pc}
     };
-    static const u32 motionExitOffsets[2] = { 0x7C, 0xD4 }; // from the function start (accel/failure exit, gyro exit)
+    static const u32 motionExitOffsets[2] = { 0x7C, 0xD4 }; // from the function start (non-gyro/failure exit, gyro exit)
+
+    // Accelerometer: hid function (FUN_00106f58 on 11.17.0-50) that writes `count` samples of 3 s16 (r1 = samples,
+    // r2 = count) into the 8 entries ring of a shared memory section (r0). We hook its entry and overwrite the
+    // samples it is about to publish.
+    static const u32 accelFuncPrologue[] = {
+        0xE92D47F0, // stmdb sp!, {r4-r10, lr}
+        0xE1A05000, // mov   r5, r0
+        0xE2527000, // subs  r7, r2, #0
+        0xE1A09001, // mov   r9, r1
+        0xE5904010, // ldr   r4, [r0, #0x10]
+        0xE3A06000, // mov   r6, #0
+        0xC3A08000, // movgt r8, #0
+    };
+    static const u32 accelOrigEntry[2] = {
+        0xE92D47F0, // stmdb sp!, {r4-r10, lr}
+        0xE1A05000, // mov   r5, r0
+    };
+    static const u32 accelRingWrapInsn = 0xE3540007; // cmp r4, #7 (at +0x20): 8 entries ring
 
     static bool patchPrepared = false;
     static u32 *hidRegPatchOffsets[2];
     static u32 *hidPatchJumpLoc;
     static u32 *motionHookLocs[2];
     static bool motionHookFound = false;
+    static u32 *accelHookLoc = NULL;
+    static bool accelHookFound = false;
 
     // Find offsets for required patches
     s64     startAddress, textTotalRoundedSize, rodataTotalRoundedSize, dataTotalRoundedSize;
@@ -499,6 +523,14 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         }
         inputRedirectionMotionHookAvailable = motionHookFound;
 
+        u32 *aoff = (u32 *)memsearch((u8 *)0x00100000, &accelFuncPrologue, totalSize, sizeof(accelFuncPrologue));
+        if(aoff != NULL && aoff[8] == accelRingWrapInsn)
+        {
+            accelHookLoc = aoff;
+            accelHookFound = true;
+        }
+        inputRedirectionAccelHookAvailable = accelHookFound;
+
         patchPrepared = true;
     }
 
@@ -529,6 +561,15 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
                     motionHookLocs[i][1] = motionCodePhys;
                 }
             }
+
+            if(accelHookFound)
+            {
+                u32 accelCodePhys = (u32)PA_FROM_VA_PTR(&motionAccelCodePatchFunc);
+                *(u32 *)(accelCodePhys + 4) = (u32)PA_FROM_VA_PTR(motionData);
+                *(u32 *)(accelCodePhys + 8) = (u32)accelHookLoc + 8; // hid's own address: back to the rest of the function
+                accelHookLoc[0] = 0xE51FF004; // ldr pc, [pc, #-4]
+                accelHookLoc[1] = accelCodePhys;
+            }
         }
         else
         {
@@ -541,6 +582,9 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
                 for(u32 i = 0; i < 2; i++)
                     memcpy(motionHookLocs[i], motionOrigExit, sizeof(motionOrigExit));
             }
+
+            if(accelHookFound)
+                memcpy(accelHookLoc, accelOrigEntry, sizeof(accelOrigEntry));
         }
     }
 

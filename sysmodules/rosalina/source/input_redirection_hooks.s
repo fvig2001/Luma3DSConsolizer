@@ -176,3 +176,46 @@ motion_exit:
     add     sp, sp, #0xc            @ original exit code
     ldmia   sp!, {r4, r5, pc}
 .pool
+
+@@@@@ Accelerometer hook @@@@@
+@ Runs at the entry of the hid function writing accelerometer samples to the shared memory ring:
+@   r0 = ring section, r1 = samples (3x s16 each), r2 = number of samples
+@ It executes the two displaced instructions of the original prologue, replaces the samples with the redirected
+@ one while the accelerometer is redirected, and jumps back to the third instruction of the function.
+@ The original code reloads r3-r4, r6-r10 and r12 before using them, so those are free to use after the pushes.
+@ motionData layout: +0 active bits (bit0 = accel), +8 accel[3]
+.global motionAccelCodePatchFunc
+.type   motionAccelCodePatchFunc, %function
+motionAccelCodePatchFunc:
+    b       accel_skip_vars
+accel_data_addr:
+    .word   0                       @ filled in by Rosalina (physical address of motionData)
+accel_return_addr:
+    .word   0                       @ filled in by Rosalina (address of the 3rd instruction of the hid function)
+
+accel_skip_vars:
+    stmdb   sp!, {r4, r5, r6, r7, r8, r9, r10, lr}  @ displaced instruction 1
+    mov     r5, r0                                  @ displaced instruction 2
+
+    ldr     r3, accel_data_addr
+    ldr     r4, [r3]
+    tst     r4, #1                  @ accelerometer redirected?
+    beq     accel_exit
+    cmp     r2, #0
+    ble     accel_exit
+
+    ldrh    r6, [r3, #8]
+    ldrh    r7, [r3, #10]
+    ldrh    r8, [r3, #12]
+    mov     r9, r1
+    mov     r10, r2
+accel_fill:
+    strh    r6, [r9], #2
+    strh    r7, [r9], #2
+    strh    r8, [r9], #2
+    subs    r10, r10, #1
+    bne     accel_fill
+
+accel_exit:
+    ldr     pc, accel_return_addr
+.pool
