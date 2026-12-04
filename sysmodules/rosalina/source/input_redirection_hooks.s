@@ -184,13 +184,14 @@ motion_exit:
     ldmia   sp!, {r4, r5, pc}
 .pool
 
-@@@@@ Accelerometer hook @@@@@
-@ Runs at the entry of the hid function writing accelerometer samples to the shared memory ring:
-@   r0 = ring section, r1 = samples (3x s16 each), r2 = number of samples
-@ It executes the two displaced instructions of the original prologue, replaces the samples with the redirected
-@ one while the accelerometer is redirected, and jumps back to the third instruction of the function.
-@ The original code reloads r3-r4, r6-r10 and r12 before using them, so those are free to use after the pushes.
-@ motionData layout: +0 active bits (bit0 = accel), +8 accel[3], +24 call counter
+@@@@@ Accelerometer hook (in the function reading the sensor) @@@@@
+@ Replaces `ldr r0, [r4, #0x24] ; bl <ring writer>` right before the call. At this point:
+@   [sp, #0x18] = final sample for the ring (3x s16), r1 = sp + 0x18, r2 = 1, [sp] = raw sample that gets stored
+@   in the "latest value" fields right after the call, r4 = hid globals. Everything it needs is free to clobber:
+@   r3, r12 and lr (lr is set to the instruction after the original bl).
+@ We overwrite both samples with the redirected one while the accelerometer is redirected, then do the work of
+@ the two displaced instructions: load r0 and call the ring writer, returning to the instruction after the bl.
+@ motionData layout: +0 active bits (bit0 = accel), +8 accel[3], +24 replaced counter, +32 entered counter
 .global motionAccelCodePatchFunc
 .type   motionAccelCodePatchFunc, %function
 motionAccelCodePatchFunc:
@@ -198,76 +199,23 @@ motionAccelCodePatchFunc:
 accel_data_addr:
     .word   0                       @ filled in by Rosalina (physical address of motionData)
 accel_return_addr:
-    .word   0                       @ filled in by Rosalina (address of the 3rd instruction of the hid function)
-
-accel_skip_vars:
-    stmdb   sp!, {r4, r5, r6, r7, r8, r9, r10, lr}  @ displaced instruction 1
-    mov     r5, r0                                  @ displaced instruction 2
-
-    ldr     r3, accel_data_addr
-    ldr     r4, [r3, #32]           @ diagnostics: count the times this stub is entered,
-    add     r4, r4, #1              @ and keep the last sample count and active word it saw
-    str     r4, [r3, #32]
-    str     r2, [r3, #40]
-    ldr     r4, [r3]
-    str     r4, [r3, #44]
-    tst     r4, #1                  @ accelerometer redirected?
-    beq     accel_exit
-    cmp     r2, #0
-    ble     accel_exit
-
-    ldr     r10, [r3, #24]          @ diagnostics: count the calls
-    add     r10, r10, #1
-    str     r10, [r3, #24]
-
-    ldrh    r6, [r3, #8]
-    ldrh    r7, [r3, #10]
-    ldrh    r8, [r3, #12]
-    mov     r9, r1
-    mov     r10, r2
-accel_fill:
-    strh    r6, [r9], #2
-    strh    r7, [r9], #2
-    strh    r8, [r9], #2
-    subs    r10, r10, #1
-    bne     accel_fill
-
-accel_exit:
-    ldr     pc, accel_return_addr
-.pool
-
-@@@@@ Accelerometer hook, second one (in the function reading the sensor) @@@@@
-@ Replaces `ldr r0, [r4, #0x24] ; bl <ring writer>` right before the call. At this point:
-@   [sp, #0x18] = final sample for the ring (3x s16), r1 = sp + 0x18, r2 = 1, [sp] = raw sample that gets stored
-@   in the "latest value" fields right after the call, r4 = hid globals. Everything it needs is free to clobber:
-@   r3, r12 and lr (lr is set to the instruction after the original bl).
-@ We overwrite both samples with the redirected one while the accelerometer is redirected, then do the work of
-@ the two displaced instructions: load r0 and call the ring writer, returning to the instruction after the bl.
-@ motionData layout: +0 active bits (bit0 = accel), +8 accel[3], +48 entered counter, +52 replaced counter
-.global motionAccelCallerCodePatchFunc
-.type   motionAccelCallerCodePatchFunc, %function
-motionAccelCallerCodePatchFunc:
-    b       acaller_skip_vars
-acaller_data_addr:
-    .word   0                       @ filled in by Rosalina (physical address of motionData)
-acaller_return_addr:
     .word   0                       @ filled in by Rosalina (instruction after the original bl)
-acaller_target_addr:
+accel_target_addr:
     .word   0                       @ filled in by Rosalina (the ring writer, target of the original bl)
 
-acaller_skip_vars:
+accel_skip_vars:
     ldr     r0, [r4, #0x24]         @ displaced instruction 1
-    ldr     r3, acaller_data_addr
-    ldr     r12, [r3, #48]          @ diagnostics: entered
+    ldr     r3, accel_data_addr
+    ldr     r12, [r3, #32]          @ diagnostics: entered
     add     r12, r12, #1
-    str     r12, [r3, #48]
+    str     r12, [r3, #32]
     ldr     r12, [r3]
     tst     r12, #1                 @ accelerometer redirected?
-    beq     acaller_call
+    beq     accel_call
 
-    ldr     r12, [r3, #52]          @ diagnostics: replaced
+    ldr     r12, [r3, #24]          @ diagnostics: replaced
     add     r12, r12, #1
-    str     r12, [r3, #52]
+    str     r12, [r3, #24]
 
     ldrh    r12, [r3, #8]
     strh    r12, [r1]               @ ring sample
@@ -279,7 +227,7 @@ acaller_skip_vars:
     strh    r12, [r1, #4]
     strh    r12, [sp, #4]
 
-acaller_call:
-    ldr     lr, acaller_return_addr @ displaced instruction 2: bl <ring writer>
-    ldr     pc, acaller_target_addr
+accel_call:
+    ldr     lr, accel_return_addr @ displaced instruction 2: bl <ring writer>
+    ldr     pc, accel_target_addr
 .pool

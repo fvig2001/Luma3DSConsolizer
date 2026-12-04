@@ -284,8 +284,7 @@ void MiscellaneousMenu_InputRedirection(void)
             {
                 Draw_DrawString(10, 30, COLOR_WHITE, "Starting InputRedirection... OK.");
                 Draw_DrawString(10, 50, COLOR_WHITE, inputRedirectionMotionHookAvailable ? "Gyroscope hook: installed" : "Gyroscope hook: NOT found in hid");
-                Draw_DrawString(10, 60, COLOR_WHITE, inputRedirectionAccelHookAvailable ? "Accelerometer hook A: installed" : "Accelerometer hook A: NOT found in hid");
-                Draw_DrawString(10, 70, COLOR_WHITE, inputRedirectionAccelCallerHookAvailable ? "Accelerometer hook B: installed" : "Accelerometer hook B: NOT found in hid");
+                Draw_DrawString(10, 60, COLOR_WHITE, inputRedirectionAccelHookAvailable ? "Accelerometer hook: installed" : "Accelerometer hook: NOT found in hid");
             }
             else
                 Draw_DrawString(10, 30, COLOR_WHITE, buf);
@@ -297,16 +296,14 @@ void MiscellaneousMenu_InputRedirection(void)
                 u32 posY = 30;
                 posY = Draw_DrawString(10, posY, COLOR_WHITE, "InputRedirection stopped successfully.\n\n");
                 {
-                    u32 d[8];
-                    char diagBuf[300];
+                    u32 d[4];
+                    char diagBuf[200];
                     InputRedirection_GetMotionDiagnostics(d);
                     sprintf(diagBuf,
                         "Gyro hook: %s, replaced %lu (entered %lu)\n"
-                        "Accel hook A (ring writer): %s\n  replaced %lu, entered %lu, last count %lu, active 0x%lx\n"
-                        "Accel hook B (sensor read): %s\n  replaced %lu, entered %lu\n\n",
+                        "Accel hook: %s, replaced %lu (entered %lu)\n\n",
                         inputRedirectionMotionHookAvailable ? "installed" : "NOT found", d[0], d[2],
-                        inputRedirectionAccelHookAvailable ? "installed" : "NOT found", d[1], d[3], d[4], d[5],
-                        inputRedirectionAccelCallerHookAvailable ? "installed" : "NOT found", d[7], d[6]);
+                        inputRedirectionAccelHookAvailable ? "installed" : "NOT found", d[1], d[3]);
                     posY = Draw_DrawString(10, posY, COLOR_WHITE, diagBuf);
                 }
                 if (isN3DS)

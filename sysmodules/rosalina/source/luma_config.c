@@ -97,6 +97,77 @@ Result LumaConfig_SaveMcuConfig(void)
     return res;
 }
 
+// Layout of the 8-byte Luma block in the MCU free register area, see arm9 CfgDataMcu
+#define LUMA_MCU_CFG_SIZE               8
+#define LUMA_MCU_CFG_OFF_LUMA_VERSION   4   // u16, checksummed
+#define LUMA_MCU_CFG_OFF_BOOTCFG        6   // u8, checksummed
+#define LUMA_MCU_CFG_OFF_CHECKSUM       7   // u8
+
+// Bits of the boot config, see BOOTCFG_* in arm9/source/config.h
+#define LUMA_BOOTCFG_NAND_BIT           BIT(0)
+#define LUMA_BOOTCFG_EMUINDEX_SHIFT     1
+#define LUMA_BOOTCFG_EMUINDEX_MASK      (3u << LUMA_BOOTCFG_EMUINDEX_SHIFT)
+#define LUMA_BOOTCFG_NOFORCEFLAG_BIT    BIT(3)
+
+static u8 LumaConfig_ComputeMcuChecksum(const u8 *data)
+{
+    // Same as computeConfigMcuChecksum in arm9/source/config.c
+    u8 checksum = 0;
+    for (u32 i = LUMA_MCU_CFG_OFF_LUMA_VERSION; i < LUMA_MCU_CFG_OFF_CHECKSUM; i++)
+        checksum += data[i];
+    return ~checksum;
+}
+
+Result LumaConfig_SetNextBootNand(bool useEmuNand, u32 emuNandIndex)
+{
+    u8 data[LUMA_MCU_CFG_SIZE];
+    u8 buf[1 + LUMA_MCU_CFG_SIZE];
+
+    // EmuNAND requires Luma3DS to have been launched from the SD card (the arm9 loader forces SysNAND otherwise)
+    if (useEmuNand)
+    {
+        s64 out = 0;
+        svcGetSystemInfo(&out, 0x10000, 0x203);
+        if (!(bool)out)
+            return -2;
+    }
+
+    Result res = mcuHwcInit();
+    if (R_FAILED(res))
+        return res;
+
+    // Select the free register index, then read the whole Luma block
+    u8 index = LUMA_MCU_CONFIG_FREE_REG_OFFSET;
+    res = MCUHWC_WriteRegister(0x60, &index, 1);
+    if (R_SUCCEEDED(res))
+        res = MCUHWC_ReadRegister(0x61, data, sizeof(data));
+
+    // Refuse to touch data that isn't valid (the arm9 loader would discard it anyway)
+    if (R_SUCCEEDED(res) && LumaConfig_ComputeMcuChecksum(data) != data[LUMA_MCU_CFG_OFF_CHECKSUM])
+        res = -1;
+
+    if (R_SUCCEEDED(res))
+    {
+        u8 bootCfg = data[LUMA_MCU_CFG_OFF_BOOTCFG];
+
+        // Make sure the arm9 loader forces these options on the next MCU reboot (it doesn't if the no-force flag is set)
+        bootCfg &= ~(LUMA_BOOTCFG_NAND_BIT | LUMA_BOOTCFG_EMUINDEX_MASK | LUMA_BOOTCFG_NOFORCEFLAG_BIT);
+        if (useEmuNand)
+            bootCfg |= LUMA_BOOTCFG_NAND_BIT | ((emuNandIndex & 3) << LUMA_BOOTCFG_EMUINDEX_SHIFT);
+
+        data[LUMA_MCU_CFG_OFF_BOOTCFG] = bootCfg;
+        data[LUMA_MCU_CFG_OFF_CHECKSUM] = LumaConfig_ComputeMcuChecksum(data);
+
+        // Write index + data in a single transaction (see LumaConfig_SaveMcuConfig)
+        buf[0] = LUMA_MCU_CONFIG_FREE_REG_OFFSET;
+        memcpy(buf + 1, data, sizeof(data));
+        res = MCUHWC_WriteRegister(0x60, buf, sizeof(buf));
+    }
+
+    mcuHwcExit();
+    return res;
+}
+
 void LumaConfig_SetMcuConfigFlags(u8 mask, u8 value)
 {
     u8 newFlags = (lumaMcuConfig.flags & ~mask) | (value & mask);

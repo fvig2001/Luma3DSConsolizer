@@ -101,6 +101,13 @@ void LumaConfig_LoadMcuConfig(void);
 Result LumaConfig_SaveMcuConfig(void);
 void LumaConfig_SetMcuConfigFlags(u8 mask, u8 value);
 
+/**
+ * Select which NAND the next MCU reboot (e.g. APT_HardwareResetAsync) will boot into.
+ * Rewrites the checksummed boot config stored in the MCU, which the arm9 loader re-applies on reboot.
+ * emuNandIndex is 0-3 (EmuNAND 1-4) and is ignored for SysNAND.
+ */
+Result LumaConfig_SetNextBootNand(bool useEmuNand, u32 emuNandIndex);
+
 void LumaConfig_ConvertComboToString(char *out, u32 combo);
 Result LumaConfig_SaveSettings(void);
 void LumaConfig_RequestSaveSettings(void);

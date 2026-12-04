@@ -155,6 +155,13 @@ static u32 scanHeldKeys(void)
     return keys;
 }
 
+void waitForKeysReleased(s32 msec)
+{
+    // Wait for nothing to be pressed (or for the timeout, if msec >= 0)
+    for (s32 n = 0; scanHeldKeys() != 0 && !menuShouldExit && isHidInitialized && (msec < 0 || n < msec); n++)
+        svcSleepThread(1 * 1000 * 1000LL);
+}
+
 u32 waitComboWithTimeout(s32 msec)
 {
     s32 n = 0;

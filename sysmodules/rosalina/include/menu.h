@@ -86,6 +86,7 @@ u32 waitInputWithTimeoutEx(u32 *outHeldKeys, s32 msec);
 u32 waitInput(void);
 
 u32 waitComboWithTimeout(s32 msec);
+void waitForKeysReleased(s32 msec);
 u32 waitCombo(void);
 
 bool menuCheckN3ds(void);

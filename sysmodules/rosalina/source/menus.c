@@ -107,6 +107,13 @@ void RosalinaMenu_PowerOffOrReboot(void)
         Draw_Lock();
         Draw_DrawString(10, 10, COLOR_TITLE, "Power Off / Reboot");
         Draw_DrawString(10, 30, COLOR_WHITE, "Press A to power off.\nPress Y to reboot.\nPress B to go back.");
+        Draw_DrawString(10, 80, COLOR_WHITE,
+            "Reboot to a specific NAND:\n"
+            "  Press L to reboot to SysNAND.\n"
+            "  Press Up to reboot to EmuNAND 1.\n"
+            "  Press Right to reboot to EmuNAND 2.\n"
+            "  Press Down to reboot to EmuNAND 3.\n"
+            "  Press Left to reboot to EmuNAND 4.");
         Draw_FlushFramebuffer();
         Draw_Unlock();
 
@@ -123,6 +130,52 @@ void RosalinaMenu_PowerOffOrReboot(void)
             // Soft shutdown
             menuLeave();
             srvPublishToSubscriber(0x203, 0);
+            return;
+        }
+        else if(pressed & (KEY_L | KEY_DUP | KEY_DRIGHT | KEY_DDOWN | KEY_DLEFT))
+        {
+            // Same index mapping as the arm9 loader uses for D-Pad at boot: Up = 1, Right = 2, Down = 3, Left = 4
+            bool useEmuNand = true;
+            u32 emuNandIndex = 0;
+
+            if(pressed & KEY_L)
+                useEmuNand = false;
+            else if(pressed & KEY_DUP)
+                emuNandIndex = 0;
+            else if(pressed & KEY_DRIGHT)
+                emuNandIndex = 1;
+            else if(pressed & KEY_DDOWN)
+                emuNandIndex = 2;
+            else
+                emuNandIndex = 3;
+
+            Result res = LumaConfig_SetNextBootNand(useEmuNand, emuNandIndex);
+            if(R_FAILED(res))
+            {
+                Draw_Lock();
+                Draw_ClearFramebuffer();
+                Draw_DrawString(10, 10, COLOR_TITLE, "Power Off / Reboot");
+                if(res == -2)
+                    Draw_DrawString(10, 30, COLOR_WHITE, "EmuNAND is only available when Luma3DS\nwas launched from the SD card.\n\nPress B to go back.");
+                else
+                    Draw_DrawFormattedString(10, 30, COLOR_WHITE, "Failed to set the boot options (0x%08lx).\n\nPress B to go back.", res);
+                Draw_FlushFramebuffer();
+                Draw_Unlock();
+
+                while(!(waitInput() & KEY_B) && !menuShouldExit);
+
+                Draw_Lock();
+                Draw_ClearFramebuffer();
+                Draw_FlushFramebuffer();
+                Draw_Unlock();
+                continue;
+            }
+
+            // Buttons held down at boot take priority over the saved boot options, so wait for the release
+            waitForKeysReleased(3000);
+
+            menuLeave();
+            APT_HardwareResetAsync();
             return;
         }
         else if(pressed & KEY_B)
