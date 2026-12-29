@@ -210,7 +210,7 @@ static float batteryPercentage;
 static float batteryVoltage;
 static u8 batteryTemperature;
 
-static Result menuUpdateMcuInfo(void)
+static Result menuReadMcuInfo(void)
 {
     Result res = 0;
     u8 data[4];
@@ -261,6 +261,23 @@ static Result menuUpdateMcuInfo(void)
 
     svcCloseHandle(*mcuHwcHandlePtr);
     return res;
+}
+
+// The menu is redrawn on every key press, but each read opens a new mcu::HWC session. Doing that
+// too quickly makes the mcu sysmodule run out of resources and crash, so read at most once a second.
+static Result menuUpdateMcuInfo(void)
+{
+    static u64 lastReadTick = 0;
+    static Result lastRes = -1;
+
+    u64 now = svcGetSystemTick();
+    if (lastReadTick == 0 || now - lastReadTick >= SYSCLOCK_ARM11)
+    {
+        lastReadTick = now;
+        lastRes = menuReadMcuInfo();
+    }
+
+    return lastRes;
 }
 
 static const char *menuGetScreenTypeStr(u8 vendorId)

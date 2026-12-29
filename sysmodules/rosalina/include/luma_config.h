@@ -101,8 +101,8 @@ void LumaConfig_LoadMcuConfig(void);
 Result LumaConfig_SaveMcuConfig(void);
 void LumaConfig_SetMcuConfigFlags(u8 mask, u8 value);
 
-// Fork settings are also kept in /luma/consolizer.bin, as the MCU loses its data when the battery is removed
-void LumaConfig_LoadConsolizerConfig(void);
+// The MCU settings are also kept in /luma/consolizer.bin, as the MCU loses its data without a battery.
+// boot.firm restores them from there.
 void LumaConfig_SaveConsolizerConfig(void);
 
 /**

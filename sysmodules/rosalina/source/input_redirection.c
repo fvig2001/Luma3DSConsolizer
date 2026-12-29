@@ -848,15 +848,14 @@ static bool autoStartSystemReady(void)
 
 void inputRedirectionAutoStartThreadMain(void)
 {
-    // 0) Wait for the system to be up, then restore the setting from SD (the MCU may have been wiped)
+    // 0) Wait for the system to be up, then make sure the SD backup of the MCU settings is current
     while(!preTerminationRequested && !autoStartSystemReady())
         svcSleepThread(AUTOSTART_POLL_NS);
 
     if(preTerminationRequested)
         return;
 
-    LumaConfig_LoadConsolizerConfig();
-    MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
+    LumaConfig_SaveConsolizerConfig();
 
     // 1) Wait until wifi is connected
     while(!autoStartShouldStop())

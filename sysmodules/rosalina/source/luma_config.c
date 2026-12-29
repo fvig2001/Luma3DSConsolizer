@@ -94,6 +94,8 @@ Result LumaConfig_SaveMcuConfig(void)
         mcuHwcExit();
     }
 
+    LumaConfig_SaveConsolizerConfig();
+
     return res;
 }
 
@@ -178,10 +180,6 @@ void LumaConfig_SetMcuConfigFlags(u8 mask, u8 value)
     }
 }
 
-#define CONSOLIZER_CONFIG_FLAGS_MASK    MCUCFG_FLAG_AUTO_INPUT_REDIRECTION
-
-static bool consolizerConfigChangedByUser = false;
-
 static Result LumaConfig_OpenConsolizerConfig(IFile *file, u32 flags)
 {
     s64 out = 0;
@@ -191,43 +189,40 @@ static Result LumaConfig_OpenConsolizerConfig(IFile *file, u32 flags)
     return IFile_Open(file, archiveId, fsMakePath(PATH_EMPTY, ""), fsMakePath(PATH_ASCII, "/luma/consolizer.bin"), flags);
 }
 
-static void LumaConfig_WriteConsolizerConfig(void)
+// Layout must match restoreConfigMcuFromFile in arm9/source/config.c
+void LumaConfig_SaveConsolizerConfig(void)
 {
+    u8 data[8] = {
+        'C', 'Z', 1,
+        lumaMcuConfig.flags,
+        lumaMcuConfig.volumeSliderOverride,
+        (u8)lumaMcuConfig.volumeSliderOverrideStereoBalance,
+        lumaMcuConfig.ledMasterBrightnessOverride,
+        0,
+    };
+    u8 checksum = 0;
+    for (u32 i = 0; i < sizeof(data) - 1; i++)
+        checksum += data[i];
+    data[sizeof(data) - 1] = (u8)~checksum;
+
     IFile file;
-    u64 total;
-    u8 flags = lumaMcuConfig.flags & CONSOLIZER_CONFIG_FLAGS_MASK;
+    u64 total = 0;
+    u8 current[sizeof(data)] = {0};
+
+    // Don't rewrite the file if it is already up to date
+    if (R_SUCCEEDED(LumaConfig_OpenConsolizerConfig(&file, FS_OPEN_READ)))
+    {
+        Result res = IFile_Read(&file, &total, current, sizeof(current));
+        IFile_Close(&file);
+        if (R_SUCCEEDED(res) && total == sizeof(current) && memcmp(current, data, sizeof(data)) == 0)
+            return;
+    }
 
     if (R_SUCCEEDED(LumaConfig_OpenConsolizerConfig(&file, FS_OPEN_CREATE | FS_OPEN_WRITE)))
     {
-        IFile_Write(&file, &total, &flags, sizeof(flags), FS_WRITE_FLUSH);
+        IFile_Write(&file, &total, data, sizeof(data), FS_WRITE_FLUSH);
         IFile_Close(&file);
     }
-}
-
-void LumaConfig_SaveConsolizerConfig(void)
-{
-    consolizerConfigChangedByUser = true;
-    LumaConfig_WriteConsolizerConfig();
-}
-
-void LumaConfig_LoadConsolizerConfig(void)
-{
-    IFile file;
-    u64 total = 0;
-    u8 flags = 0;
-
-    if (consolizerConfigChangedByUser)
-        return;
-
-    if (R_SUCCEEDED(LumaConfig_OpenConsolizerConfig(&file, FS_OPEN_READ)))
-    {
-        Result res = IFile_Read(&file, &total, &flags, sizeof(flags));
-        IFile_Close(&file);
-        if (R_SUCCEEDED(res) && total == sizeof(flags))
-            LumaConfig_SetMcuConfigFlags(CONSOLIZER_CONFIG_FLAGS_MASK, flags);
-    }
-    else if (lumaMcuConfig.flags & CONSOLIZER_CONFIG_FLAGS_MASK)
-        LumaConfig_WriteConsolizerConfig(); // setting made before this file existed
 }
 
 void LumaConfig_ConvertComboToString(char *out, u32 combo)

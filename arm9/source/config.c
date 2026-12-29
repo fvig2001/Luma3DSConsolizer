@@ -729,6 +729,39 @@ static void writeConfigMcu(void)
     I2C_writeRegBuf(I2C_DEV_MCU, 0x61, data, sizeof(CfgDataMcu));
 }
 
+// Backup of the MCU settings, kept up to date by Rosalina. Layout: 'C', 'Z', version (1), flags,
+// volume override, stereo balance, LED brightness override, checksum
+#define CONSOLIZER_FILE     "consolizer.bin"
+#define CONSOLIZER_SIZE     8
+
+static bool hasConsolizerFile(void)
+{
+    return getFileSize(CONSOLIZER_FILE) != 0;
+}
+
+static void restoreConfigMcuFromFile(void)
+{
+    u8 data[CONSOLIZER_SIZE] = {0};
+    u32 size = fileRead(data, CONSOLIZER_FILE, sizeof(data));
+
+    if (size == 1) // written by the previous version: only the InputRedirection auto-start flag
+        configDataMcu.flags |= data[0] & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION;
+    else if (size == CONSOLIZER_SIZE && data[0] == 'C' && data[1] == 'Z' && data[2] == 1)
+    {
+        u8 checksum = 0;
+        for (u32 i = 0; i < CONSOLIZER_SIZE - 1; i++)
+            checksum += data[i];
+
+        if (data[CONSOLIZER_SIZE - 1] != (u8)~checksum)
+            return;
+
+        configDataMcu.flags = data[3];
+        configDataMcu.volumeSliderOverride = data[4];
+        configDataMcu.volumeSliderOverrideStereoBalance = (s8)data[5];
+        configDataMcu.ledMasterBrightnessOverride = data[6];
+    }
+}
+
 static bool readConfigMcu(void)
 {
     u8 data[sizeof(CfgDataMcu)];
@@ -748,6 +781,7 @@ static bool readConfigMcu(void)
     {
         // Invalid data stored in MCU...
         resetConfigMcu();
+        restoreConfigMcuFromFile();
         configData.bootConfig = 0;
         // Perform upgrade process (ignoring failures)
         doLumaUpgradeProcess();
@@ -818,6 +852,11 @@ bool readConfig(void)
     }
     else
         ret = true;
+
+    // With a backup on storage, this console has been set up before: never force the configuration menu.
+    // An unreadable config.ini is left as is, defaults are used for this boot.
+    if(!ret)
+        ret = hasConsolizerFile();
 
     configData.bootConfig = configDataMcu.bootCfg;
     configData.mcuConfigFlags = configDataMcu.flags;

@@ -274,7 +274,7 @@ int main(void)
     MyThread *errDispThread = errDispCreateThread();
     bootdiagCreateThread();
 
-    // Always started: it first restores the saved setting from SD, then auto-starts if enabled
+    // Always started: it first backs up the MCU settings to SD, then auto-starts InputRedirection if enabled
     MyThread *irAutoStartThread = inputRedirectionAutoStartCreateThread();
 
     if (R_FAILED(ServiceManager_Run(services, notifications, NULL)))
