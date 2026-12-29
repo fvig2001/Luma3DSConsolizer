@@ -86,7 +86,8 @@ int inputRedirectionStartResult;
        +28 u32  gyro samples replaced (counter written by the hook)      +36 u32  gyro hook entered
    ------------------------------------------------------------------------------------------------ */
 
-#define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2) // 500ms without motion packets => release sensors
+#define MOTION_TIMEOUT_TICKS    (SYSCLOCK_ARM11 / 2)
+#define REHID_MOTION_DATA_MARKER 0x52484D44u // 500ms without motion packets => release sensors
 
 bool inputRedirectionMotionHookAvailable = false;      // gyroscope
 bool inputRedirectionAccelHookAvailable = false;       // accelerometer
@@ -481,6 +482,12 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
     static u32 accelHookOrig[2];
     static bool accelHookFound = false;
 
+    // rehid exposes a stable data marker instead of the stock Nintendo HID
+    // sensor-reading functions. Rosalina replaces the marker with the physical
+    // address of motionData; rehid consumes that block in its own sampling code.
+    static u32 *rehidMotionDataPtrLoc = NULL;
+    static bool rehidMotionHookFound = false;
+
     // Find offsets for required patches
     s64     startAddress, textTotalRoundedSize, rodataTotalRoundedSize, dataTotalRoundedSize;
     u32     totalSize;
@@ -522,7 +529,13 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
         hidRegPatchOffsets[1] = off2;
         hidPatchJumpLoc = off3;
 
-        // Motion hook is optional: if hid differs from the known layout, buttons/touch still work
+        // rehid is a replacement HID module and does not contain Nintendo's
+        // sensor-read functions. Detect its explicit ABI marker first.
+        u32 rehidMarker = REHID_MOTION_DATA_MARKER;
+        rehidMotionDataPtrLoc = (u32 *)memsearch((u8 *)0x00100000, &rehidMarker, totalSize, sizeof(rehidMarker));
+        rehidMotionHookFound = (rehidMotionDataPtrLoc != NULL);
+
+        // Stock HID path: retain the existing instruction-pattern hooks.
         u32 *moff = (u32 *)memsearch((u8 *)0x00100000, &motionFuncPrologue, totalSize, sizeof(motionFuncPrologue));
         if(moff != NULL)
         {
@@ -536,7 +549,7 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
             }
             motionHookFound = ok;
         }
-        inputRedirectionMotionHookAvailable = motionHookFound;
+        inputRedirectionMotionHookAvailable = motionHookFound || rehidMotionHookFound;
 
         u32 *coff = (u32 *)memsearch((u8 *)0x00100000, &accelPattern, totalSize, sizeof(accelPattern));
         if(coff != NULL && coff[10] == accelLoadInsn && (coff[11] & 0xFF000000) == 0xEB000000) // ldr r0 ; bl
@@ -546,7 +559,7 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
             accelHookOrig[1] = coff[11];
             accelHookFound = true;
         }
-        inputRedirectionAccelHookAvailable = accelHookFound;
+        inputRedirectionAccelHookAvailable = accelHookFound || rehidMotionHookFound;
 
         patchPrepared = true;
     }
@@ -567,6 +580,9 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
 
             *hidRegPatchOffsets[0] = *hidRegPatchOffsets[1] = hidDataPhys;
             memcpy(hidPatchJumpLoc, &hidHook, sizeof(hidHook));
+
+            if(rehidMotionHookFound)
+                *rehidMotionDataPtrLoc = (u32)PA_FROM_VA_PTR(motionData);
 
             if(motionHookFound)
             {
@@ -594,6 +610,9 @@ static Result InputRedirection_DoUndoHidPatches(Handle processHandle, bool doPat
             memcpy(hidRegPatchOffsets[0], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidRegPatchOffsets[1], &hidOrigRegisterAndValue, sizeof(hidOrigRegisterAndValue));
             memcpy(hidPatchJumpLoc, &hidOrigCode, sizeof(hidOrigCode));
+
+            if(rehidMotionHookFound)
+                *rehidMotionDataPtrLoc = REHID_MOTION_DATA_MARKER;
 
             if(motionHookFound)
             {
@@ -674,14 +693,15 @@ cleanup:
 }
 
 
+// Held while the hid/ir patches are being changed by InputRedirection_Start or by a button press
+static volatile int inputRedirectionBusy = 0;
+
 Result InputRedirection_Start(void)
 {
-    static volatile int busy = 0;
-
     if(inputRedirectionEnabled)
         return 0;
 
-    if(__sync_lock_test_and_set(&busy, 1))
+    if(__sync_lock_test_and_set(&inputRedirectionBusy, 1))
         return -1; // another thread (menu / auto-start) is already starting it
 
     for(u32 i = 6; i < 10; i++)
@@ -713,8 +733,81 @@ Result InputRedirection_Start(void)
     if(res == 0)
         miscellaneousMenu.items[2].title = "Stop InputRedirection";
 
-    __sync_lock_release(&busy);
+    __sync_lock_release(&inputRedirectionBusy);
     return res;
+}
+
+#define BUTTON_PRESS_RESUME_NS  (300 * 1000 * 1000LL) // let the application resume after the menu closes
+#define BUTTON_PRESS_STEP_NS    (5 * 1000 * 1000LL)
+#define BUTTON_PRESS_STEPS      20                    // held for 100ms
+#define IR_BUTTON_ZR            0x200u
+#define IR_BUTTON_ZL            0x400u
+
+static bool buttonPressOwnsPatches = false;
+
+Result InputRedirection_PrepareButtonPress(void)
+{
+    if(__sync_lock_test_and_set(&inputRedirectionBusy, 1))
+        return -1;
+
+    Result res = 0;
+    buttonPressOwnsPatches = !inputRedirectionEnabled;
+
+    if(buttonPressOwnsPatches)
+    {
+        // Discard whatever an earlier InputRedirection session may have left behind
+        static const u32 idleHidData[] = { 0x00000FFF, 0x02000000, 0x007FF7FF, 0x00000000, 0x00000000, 0x00000FFF, 0x02000000, 0x007FF7FF };
+        u32 *hidDataPhys = PA_FROM_VA_PTR(hidData);
+        u32 *irDataPhys = PA_FROM_VA_PTR(irData);
+
+        memcpy(hidDataPhys, idleHidData, sizeof(idleHidData));
+        *irDataPhys = 0x80800081;
+
+        res = InputRedirection_DoOrUndoPatches();
+    }
+
+    if(R_FAILED(res))
+        __sync_lock_release(&inputRedirectionBusy);
+
+    return res;
+}
+
+// Must follow a successful InputRedirection_PrepareButtonPress, with the Rosalina menu closed
+void InputRedirection_PerformButtonPress(u32 keys)
+{
+    volatile u32 *remoteHid = (volatile u32 *)PA_FROM_VA_PTR(&hidData[5]); // active low
+    volatile u32 *remoteIr = (volatile u32 *)PA_FROM_VA_PTR(irData);       // active high
+
+    u32 pad = keys & 0xFFF;
+    u32 ir = ((keys & KEY_ZL) ? IR_BUTTON_ZL : 0) | ((keys & KEY_ZR) ? IR_BUTTON_ZR : 0);
+
+    svcSleepThread(BUTTON_PRESS_RESUME_NS);
+
+    u32 savedPad = *remoteHid;
+    u32 savedIr = *remoteIr;
+
+    // Written repeatedly in case a network packet overwrites it (InputRedirection running)
+    for(u32 i = 0; i < BUTTON_PRESS_STEPS; i++)
+    {
+        if(pad != 0)
+            *remoteHid &= ~pad;
+        if(ir != 0)
+            *remoteIr |= ir;
+        svcSleepThread(BUTTON_PRESS_STEP_NS);
+    }
+
+    // Release only what we pressed
+    if(pad != 0)
+        *remoteHid |= savedPad & pad;
+    if(ir != 0)
+        *remoteIr &= ~(ir & ~savedIr);
+
+    svcSleepThread(50 * 1000 * 1000LL); // give hid time to see the release
+
+    if(buttonPressOwnsPatches)
+        InputRedirection_DoOrUndoPatches();
+
+    __sync_lock_release(&inputRedirectionBusy);
 }
 
 #define AUTOSTART_MAX_TRIES     5
@@ -755,10 +848,20 @@ static bool autoStartSystemReady(void)
 
 void inputRedirectionAutoStartThreadMain(void)
 {
-    // 1) Wait until soc:U (and ir:rst on N3DS) exist and wifi is connected
+    // 0) Wait for the system to be up, then restore the setting from SD (the MCU may have been wiped)
+    while(!preTerminationRequested && !autoStartSystemReady())
+        svcSleepThread(AUTOSTART_POLL_NS);
+
+    if(preTerminationRequested)
+        return;
+
+    LumaConfig_LoadConsolizerConfig();
+    MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
+
+    // 1) Wait until wifi is connected
     while(!autoStartShouldStop())
     {
-        if(autoStartSystemReady() && Wifi__IsConnected())
+        if(Wifi__IsConnected())
             break;
         svcSleepThread(AUTOSTART_POLL_NS);
     }

@@ -99,8 +99,9 @@ void MiscellaneousMenu_UpdateAutoInputRedirectionEntry(void)
 
 void MiscellaneousMenu_ToggleAutoInputRedirection(void)
 {
-    // Stored in MCU, saved immediately
+    // Stored in MCU and on SD, saved immediately
     LumaConfig_SetMcuConfigFlags(MCUCFG_FLAG_AUTO_INPUT_REDIRECTION, lumaMcuConfig.flags ^ MCUCFG_FLAG_AUTO_INPUT_REDIRECTION);
+    LumaConfig_SaveConsolizerConfig();
     MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
 }
 

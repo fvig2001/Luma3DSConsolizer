@@ -790,12 +790,13 @@ static void applyLedMasterBrightnessOverride(void)
 
 bool readConfig(void)
 {
-    bool retMcu, ret;
+    bool ret;
 
-    retMcu = readConfigMcu();
+    // A removed battery wipes the MCU data (readConfigMcu rebuilds it), but config.ini is still valid: keep it
+    readConfigMcu();
     applyLedMasterBrightnessOverride();
     ret = readLumaIniConfig();
-    if(!retMcu || !ret ||
+    if(!ret ||
        configData.formatVersionMajor != CONFIG_VERSIONMAJOR ||
        configData.formatVersionMinor != CONFIG_VERSIONMINOR)
     {

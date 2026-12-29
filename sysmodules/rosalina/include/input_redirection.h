@@ -49,6 +49,10 @@ Result InputRedirection_DoOrUndoPatches(void);
 /// Returns 0 on success (or if already running).
 Result InputRedirection_Start(void);
 
+/// One-shot button press (KEY_* bits: A/B/X/Y/L/R/D-Pad/Start/Select/ZL/ZR)
+Result InputRedirection_PrepareButtonPress(void);
+void InputRedirection_PerformButtonPress(u32 keys);
+
 /// Thread that waits for wifi, then starts input redirection (up to 5 attempts).
 MyThread *inputRedirectionAutoStartCreateThread(void);
 void inputRedirectionAutoStartThreadMain(void);

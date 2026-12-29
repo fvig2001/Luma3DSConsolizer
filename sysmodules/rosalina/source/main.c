@@ -274,9 +274,8 @@ int main(void)
     MyThread *errDispThread = errDispCreateThread();
     bootdiagCreateThread();
 
-    MyThread *irAutoStartThread = NULL;
-    if (lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_INPUT_REDIRECTION)
-        irAutoStartThread = inputRedirectionAutoStartCreateThread();
+    // Always started: it first restores the saved setting from SD, then auto-starts if enabled
+    MyThread *irAutoStartThread = inputRedirectionAutoStartCreateThread();
 
     if (R_FAILED(ServiceManager_Run(services, notifications, NULL)))
         svcBreak(USERBREAK_PANIC);
