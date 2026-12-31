@@ -38,6 +38,7 @@
 #include "pmdbgext.h"
 #include "plugin.h"
 #include "process_patches.h"
+#include "title_id_server.h"
 
 typedef struct DspFirmSegmentHeader {
     u32 offset;
@@ -75,6 +76,7 @@ Menu miscellaneousMenu = {
         { "Dump DSP firmware", METHOD, .method = &MiscellaneousMenu_DumpDspFirm },
         { "Show temperature in Fahrenheit", METHOD, .method = &MiscellaneousMenu_ToggleTemperatureUnit },
         { "Auto-start InputRedirection: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoInputRedirection },
+        { "Start Title ID server", METHOD, .method = &MiscellaneousMenu_TitleIdServer },
         {},
     }
 };
@@ -408,6 +410,39 @@ void MiscellaneousMenu_UpdateTimeDateNtp(void)
         else
             Draw_DrawFormattedString(10, posY + 2 * SPACING_Y, COLOR_WHITE, "Time/date updated successfully.") + SPACING_Y;
 
+        Draw_FlushFramebuffer();
+        Draw_Unlock();
+    }
+    while(!(waitInput() & KEY_B) && !menuShouldExit);
+}
+
+void MiscellaneousMenu_TitleIdServer(void)
+{
+    bool wasEnabled = titleIdServerEnabled;
+    Result res;
+
+    Draw_Lock();
+    Draw_ClearFramebuffer();
+    Draw_FlushFramebuffer();
+    Draw_Unlock();
+
+    if (wasEnabled)
+        res = TitleIdServer_Disable(5 * 1000 * 1000 * 1000LL);
+    else
+        res = TitleIdServer_Enable();
+
+    miscellaneousMenu.items[8].title = titleIdServerEnabled ? "Stop Title ID server" : "Start Title ID server";
+
+    do
+    {
+        Draw_Lock();
+        Draw_DrawString(10, 10, COLOR_TITLE, "Miscellaneous options menu");
+        if (res != 0)
+            Draw_DrawFormattedString(10, 30, COLOR_WHITE, "Operation failed (0x%08lx).\nIs the system done loading?", (u32)res);
+        else if (wasEnabled)
+            Draw_DrawString(10, 30, COLOR_WHITE, "Title ID server stopped.");
+        else
+            Draw_DrawFormattedString(10, 30, COLOR_WHITE, "Title ID server listening on UDP port %d.", TITLE_ID_SERVER_PORT);
         Draw_FlushFramebuffer();
         Draw_Unlock();
     }
