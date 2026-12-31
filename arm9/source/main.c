@@ -363,6 +363,9 @@ boot:
         writeConfig(false);
     }
 
+    //Rosalina's input redirection carries over to GBA and DS(i) mode and back
+    updateInputRedirectionFlags(firmType == TWL_FIRM || firmType == AGB_FIRM);
+
     bool loadFromStorage = CONFIG(LOADEXTFIRMSANDMODULES);
     u32 firmVersion = loadNintendoFirm(&firmType, nandType, loadFromStorage, isSafeMode);
 

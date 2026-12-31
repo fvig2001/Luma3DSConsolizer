@@ -18,6 +18,7 @@
 #include <arpa/inet.h>
 #include <string.h>
 #include "title_id_server.h"
+#include "ifile.h"
 #include "MyThread.h"
 #include "menu.h"
 #include "minisoc.h"
@@ -157,4 +158,38 @@ Result TitleIdServer_Enable(void)
     Result res = TitleIdServer_Start();
     __sync_lock_release(&enableBusy);
     return res;
+}
+
+// Stored in a file, as there is no free bit left in the MCU settings
+bool titleIdAutoStart = false;
+
+static Result openAutoStartFile(IFile *file, u32 flags)
+{
+    s64 isSdMode = 0;
+    svcGetSystemInfo(&isSdMode, 0x10000, 0x203);
+    return IFile_Open(file, isSdMode ? ARCHIVE_SDMC : ARCHIVE_NAND_RW, fsMakePath(PATH_EMPTY, ""),
+                      fsMakePath(PATH_ASCII, "/luma/title_id_autostart.bin"), flags);
+}
+
+void TitleIdServer_LoadAutoStart(void)
+{
+    IFile file;
+    u64 total = 0;
+    u8 value = 0;
+    if (R_FAILED(openAutoStartFile(&file, FS_OPEN_READ)))
+        return;
+    titleIdAutoStart = R_SUCCEEDED(IFile_Read(&file, &total, &value, 1)) && total == 1 && value == 1;
+    IFile_Close(&file);
+}
+
+void TitleIdServer_SetAutoStart(bool enabled)
+{
+    IFile file;
+    u64 total = 0;
+    u8 value = enabled ? 1 : 0;
+    if (R_FAILED(openAutoStartFile(&file, FS_OPEN_CREATE | FS_OPEN_WRITE)))
+        return;
+    if (R_SUCCEEDED(IFile_Write(&file, &total, &value, 1, FS_WRITE_FLUSH)))
+        titleIdAutoStart = enabled;
+    IFile_Close(&file);
 }

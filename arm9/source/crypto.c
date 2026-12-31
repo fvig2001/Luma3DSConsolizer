@@ -417,6 +417,21 @@ int ctrNandWrite(u32 sector, u32 sectorCount, const u8 *inbuf)
     return result;
 }
 
+void decryptNcchSection(const Ncch *ncch, u8 type, void *data, u32 size)
+{
+    __attribute__((aligned(4))) u8 ncchCtr[AES_BLOCK_SIZE] = {0};
+    __attribute__((aligned(4))) u8 keyY[AES_BLOCK_SIZE];
+
+    for(u32 i = 0; i < 8; i++)
+        ncchCtr[7 - i] = ncch->partitionId[i];
+    ncchCtr[8] = type;
+    memcpy(keyY, ncch->sig, sizeof(keyY));
+
+    aes_setkey(0x2C, keyY, AES_KEYY, AES_INPUT_BE | AES_INPUT_NORMAL);
+    aes_use_keyslot(0x2C);
+    aes(data, data, size / AES_BLOCK_SIZE, ncchCtr, AES_CTR_MODE, AES_INPUT_BE | AES_INPUT_NORMAL);
+}
+
 u32 decryptExeFs(Cxi *cxi)
 {
     if(memcmp(cxi->ncch.magic, "NCCH", 4) != 0) return 0;

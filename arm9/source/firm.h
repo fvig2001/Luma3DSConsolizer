@@ -36,4 +36,6 @@ u32 patchTwlFirm(u32 firmVersion, bool loadFromStorage, bool doUnitinfoPatch);
 u32 patchAgbFirm(bool loadFromStorage, bool doUnitinfoPatch);
 u32 patch1x2xNativeAndSafeFirm(void);
 u32 patchPrototypeNative(FirmwareSource nandType, bool doUnitinfoPatch);
+// end: Behind the compressed data. Works in place and doesn't check anything.
+int lzss_decompress(u8 *end);
 void launchFirm(int argc, char **argv);

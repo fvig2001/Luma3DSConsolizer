@@ -78,6 +78,7 @@ Menu miscellaneousMenu = {
         { "Auto-start InputRedirection: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoInputRedirection },
         { "Start Title ID server", METHOD, .method = &MiscellaneousMenu_TitleIdServer },
         { "Auto-start Title ID server: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoTitleIdServer },
+        { "InputRedirection in DS mode: ON ", METHOD, .method = &MiscellaneousMenu_ToggleDsInputRedirection },
         {},
     }
 };
@@ -235,6 +236,7 @@ void MiscellaneousMenu_InputRedirection(void)
     if(wasEnabled)
     {
         res = InputRedirection_Disable(5 * 1000 * 1000 * 1000LL);
+        LumaConfig_SetMcuConfigFlags(MCUCFG_FLAG_INPUT_REDIRECTION, 0);
         if(res != 0)
             sprintf(buf, "Failed to stop InputRedirection (0x%08lx).", (u32)res);
         else
@@ -279,6 +281,10 @@ void MiscellaneousMenu_InputRedirection(void)
 
                 if(res != 0)
                     sprintf(buf, "Starting InputRedirection... failed (0x%08lx).", (u32)res);
+                else
+                {
+                    miscellaneousMenu.items[2].title = "Stop InputRedirection";
+                }
 
                 done = true;
             }
@@ -420,15 +426,27 @@ void MiscellaneousMenu_UpdateTimeDateNtp(void)
 void MiscellaneousMenu_UpdateTitleIdServerEntries(void)
 {
     miscellaneousMenu.items[8].title = titleIdServerEnabled ? "Stop Title ID server" : "Start Title ID server";
-    miscellaneousMenu.items[9].title = (lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_TITLE_ID_SERVER) ?
+    miscellaneousMenu.items[9].title = titleIdAutoStart ?
         "Auto-start Title ID server: ON " : "Auto-start Title ID server: OFF";
 }
 
 void MiscellaneousMenu_ToggleAutoTitleIdServer(void)
 {
-    // Stored in MCU (and backed up to consolizer.bin), takes effect on the next boot
-    LumaConfig_SetMcuConfigFlags(MCUCFG_FLAG_AUTO_TITLE_ID_SERVER, lumaMcuConfig.flags ^ MCUCFG_FLAG_AUTO_TITLE_ID_SERVER);
+    // Takes effect on the next boot
+    TitleIdServer_SetAutoStart(!titleIdAutoStart);
     MiscellaneousMenu_UpdateTitleIdServerEntries();
+}
+
+void MiscellaneousMenu_UpdateDsInputRedirectionEntry(void)
+{
+    miscellaneousMenu.items[10].title = inputRedirectionDsEnabled ?
+        "InputRedirection in DS mode: ON " : "InputRedirection in DS mode: OFF";
+}
+
+void MiscellaneousMenu_ToggleDsInputRedirection(void)
+{
+    InputRedirection_SetDsSetting(!inputRedirectionDsEnabled);
+    MiscellaneousMenu_UpdateDsInputRedirectionEntry();
 }
 
 void MiscellaneousMenu_TitleIdServer(void)

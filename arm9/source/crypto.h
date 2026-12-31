@@ -117,6 +117,8 @@ void sha(void *res, const void *src, u32 size, u32 mode);
 int ctrNandInit(void);
 int ctrNandRead(u32 sector, u32 sectorCount, u8 *outbuf);
 int ctrNandWrite(u32 sector, u32 sectorCount, const u8 *inbuf);
+// type: 1: extended header, 2: ExeFS. Decrypts data from the start of it in place.
+void decryptNcchSection(const Ncch *ncch, u8 type, void *data, u32 size);
 u32 decryptExeFs(Cxi *cxi);
 u32 decryptNusFirm(const Ticket *ticket, Cxi *cxi, u32 ncchSize);
 void setupKeyslots(void);

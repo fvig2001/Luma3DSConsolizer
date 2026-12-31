@@ -388,6 +388,9 @@ static int configIniHandler(void* user, const char* section, const char* name, c
             }
         }
 
+        // Was used by earlier builds before this became a Rosalina option. Unknown options reset the whole configuration.
+        if (strcmp(name, "gba_input_redirection") == 0) return 1;
+
         // Multi-choice options displayed on the Luma3DS boot screen
 
         if (strcmp(name, "default_emunand_number") == 0) {
@@ -804,6 +807,33 @@ static bool readConfigMcu(void)
     }
 
     return true;
+}
+
+// Input redirection stays enabled when launching a GBA or DS(i) game and when returning from it (Rosalina starts it again),
+// but not after any other reboot.
+void updateInputRedirectionFlags(bool isLgyFirm)
+{
+    u8 flags = configDataMcu.flags;
+
+    if (isLgyFirm)
+    {
+        if (flags & MCUCFG_FLAG_INPUT_REDIRECTION) flags |= MCUCFG_FLAG_INPUT_REDIRECTION_LGY;
+    }
+    else
+    {
+        if (!(flags & MCUCFG_FLAG_INPUT_REDIRECTION_LGY)) flags &= ~MCUCFG_FLAG_INPUT_REDIRECTION;
+        flags &= ~MCUCFG_FLAG_INPUT_REDIRECTION_LGY;
+    }
+
+    if (flags == configDataMcu.flags)
+        return;
+
+    configDataMcu.flags = flags;
+    configData.mcuConfigFlags = flags;
+
+    // Not checksummed
+    I2C_writeReg(I2C_DEV_MCU, 0x60, 200 - sizeof(CfgDataMcu) + offsetof(CfgDataMcu, flags));
+    I2C_writeReg(I2C_DEV_MCU, 0x61, flags);
 }
 
 static void applyLedMasterBrightnessOverride(void)

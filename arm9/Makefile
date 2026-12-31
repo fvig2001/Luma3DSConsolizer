@@ -49,7 +49,7 @@ APP_TITLE	:=	Luma3DS
 TARGET		:=	$(notdir $(CURDIR))
 BUILD		:=	build
 SOURCES		:=	source source/fatfs source/fatfs/sdmmc
-DATA		:=	data
+DATA		:=	data ../agb_remote_input/bin ../remote_input/bin
 INCLUDES	:=	include
 
 #---------------------------------------------------------------------------------

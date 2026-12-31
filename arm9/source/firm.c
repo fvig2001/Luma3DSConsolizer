@@ -30,6 +30,8 @@
 #include "fs.h"
 #include "exceptions.h"
 #include "patches.h"
+#include "agb_remote_input.h"
+#include "twl_remote_input.h"
 #include "memory.h"
 #include "cache.h"
 #include "emunand.h"
@@ -314,7 +316,7 @@ void loadHomebrewFirm(u32 pressed)
     launchFirm(wantsScreenInit ? 2 : 1, argv);
 }
 
-static int lzss_decompress(u8 *end)
+int lzss_decompress(u8 *end)
 {
     unsigned int v1; // r1@2
     u8 *v2; // r2@2
@@ -449,7 +451,7 @@ static CopyKipResult copyKip(u8 *dst, const u8 *src, u32 maxSize, bool decompres
 
     return res;
 }
-static void mergeSection0(FirmwareType firmType, u32 firmVersion, bool loadFromStorage)
+static void mergeSection0(FirmwareType firmType, u32 firmVersion, bool loadFromStorage, bool agbRemoteInput)
 {
     u32 srcModuleSize,
         nbModules = 0;
@@ -532,10 +534,24 @@ static void mergeSection0(FirmwareType firmType, u32 firmVersion, bool loadFromS
         // Decompress stock TwlBg so that we can patch it
         bool isStockTwlBg = firmType == TWL_FIRM && strcmp(moduleList[i].name, "TwlBg") == 0;
 
-        CopyKipResult copyRes = copyKip(dst, moduleList[i].src, maxModuleSize, isStockTwlBg);
+        // Same for AgbBg, but only if we have something to add
+        bool isStockAgbBg = agbRemoteInput && strcmp(moduleList[i].name, "AgbBg") == 0;
+
+        CopyKipResult copyRes = copyKip(dst, moduleList[i].src, maxModuleSize, isStockTwlBg || isStockAgbBg);
 
         if (isStockTwlBg)
+        {
             patchTwlBg(copyRes.codeDstAddr, copyRes.codeSize);
+            addTwlRemoteInput(copyRes.codeDstAddr, copyRes.codeSize,
+                              (configData.mcuConfigFlags & MCUCFG_FLAG_INPUT_REDIRECTION) != 0);
+        }
+
+        if (isStockAgbBg)
+        {
+            // Games still work without it
+            u32 newSize = addAgbRemoteInput((Cxi *)dst, copyRes.codeDstAddr, copyRes.codeSize, maxModuleSize);
+            if (newSize != 0) copyRes.cxiSize = newSize;
+        }
 
         dst += copyRes.cxiSize;
         maxModuleSize -= copyRes.cxiSize;
@@ -637,7 +653,7 @@ u32 patchNativeFirm(u32 firmVersion, FirmwareSource nandType, bool loadFromStora
 
     ret += patchP9AccessChecks(process9Offset, process9Size);
 
-    mergeSection0(NATIVE_FIRM, firmVersion, loadFromStorage);
+    mergeSection0(NATIVE_FIRM, firmVersion, loadFromStorage, false);
     firm->section[0].size = 0;
 
     return ret;
@@ -685,7 +701,7 @@ u32 patchTwlFirm(u32 firmVersion, bool loadFromStorage, bool doUnitinfoPatch)
     ret += patchLgyK11(section1, section1Size, section2, section2Size);
 
     // Also patch TwlBg here
-    mergeSection0(TWL_FIRM, 0, loadFromStorage);
+    mergeSection0(TWL_FIRM, 0, loadFromStorage, false);
     firm->section[0].size = 0;
 
     return ret;
@@ -722,9 +738,11 @@ u32 patchAgbFirm(bool loadFromStorage, bool doUnitinfoPatch)
     //Apply UNITINFO patch
     if(doUnitinfoPatch) ret += patchUnitInfoValueSet(arm9Section, kernel9Size);
 
-    if(loadFromStorage)
+    //Only if it was running in Rosalina when the game was launched
+    bool agbRemoteInput = (configData.mcuConfigFlags & MCUCFG_FLAG_INPUT_REDIRECTION) != 0;
+    if(loadFromStorage || agbRemoteInput)
     {
-        mergeSection0(AGB_FIRM, 0, true);
+        mergeSection0(AGB_FIRM, 0, loadFromStorage, agbRemoteInput);
         firm->section[0].size = 0;
     }
 
@@ -780,7 +798,7 @@ u32 patch1x2xNativeAndSafeFirm(void)
         ret += patchKernel9Panic(arm9Section, kernel9Size);
         ret += patchP9AccessChecks(process9Offset, process9Size);
 
-        mergeSection0(NATIVE_FIRM, 0x45, false); // may change in the future
+        mergeSection0(NATIVE_FIRM, 0x45, false, false); // may change in the future
         firm->section[0].size = 0;
     }
 

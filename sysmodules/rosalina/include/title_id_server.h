@@ -15,5 +15,9 @@
 
 extern volatile bool titleIdServerEnabled;
 
+extern bool titleIdAutoStart;
+
+void TitleIdServer_LoadAutoStart(void);
+void TitleIdServer_SetAutoStart(bool enabled);
 Result TitleIdServer_Enable(void);
 Result TitleIdServer_Disable(s64 timeout);

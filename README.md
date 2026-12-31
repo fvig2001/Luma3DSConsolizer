@@ -44,6 +44,67 @@ Once boot9strap has been installed, simply download the [latest release archive]
 
 We have a wiki, however it is currently very outdated.
 
+## Remote input in DS and GBA games
+
+**This is only in this fork.** It is unofficial, so please don't report problems with it to the Luma3DS developers.
+
+InputRedirection normally stops when the console switches to DS or GBA mode. Here it continues: A small program runs next to the game, connects to your Wi-Fi network and receives buttons, stick and touch in the same format. Existing InputRedirection apps work without changes.
+
+**Anyone on your network can control the game while this is active, and close it or turn off the console.** There is no password because the apps don't support it. Only use it in networks you trust.
+
+### How to use it
+
+1. Connect to your network in the System Settings as usual. Only 2.4 GHz networks with WPA2 (AES) and a password work.
+2. Select "Start InputRedirection" in Rosalina's "Miscellaneous options" and enter the address that it shows in your app.
+3. Start a DS cartridge or a GBA game from the HOME Menu. It connects about 5 seconds after the start of the game.
+
+To play without it, select "Stop InputRedirection" before you start the game. The setting is kept when you come back from a game, but not when you restart the console.
+
+You don't need any other files. The Wi-Fi chip needs Nintendo's firmware, which is **not included here**. In DS games the program restarts the firmware that the 3DS has left in the chip, so it needs no copy of it. For GBA games Luma3DS reads it from the system software of your console each time. It also reads the saved networks of the console. It changes neither of them.
+
+Games normally get the same address as the console, so you don't have to change anything in your app. If the remote doesn't work in a game, the router may have given it another address. Reserving the console's address in the router's settings prevents that.
+
+### What works
+
+So far this has only been tested on a New Nintendo 2DS XL with Pokémon games.
+
+| | DS cartridges | GBA games |
+|---|---|---|
+| Buttons | Yes | Yes |
+| Stick | As D-pad | As D-pad |
+| Touch | Yes | - |
+| HOME on the remote | Press it twice to go to the HOME Menu | Like the button of the console, also in the dialog that it opens |
+| POWER on the remote | Like the button of the console, but the remote can't use the dialog that it opens | Like the button of the console |
+| Status | Not shown | The bottom screen shows the address or what went wrong |
+
+**Going to the HOME Menu or turning off the console closes a DS game. Progress that isn't saved is lost.**
+
+Limits of DS games:
+* The wireless features don't work, see below. Pokémon Diamond, Pearl, Platinum, HeartGold and SoulSilver are an exception for Nintendo Wi-Fi Connection (not tested on a console yet).
+* The sound may stop for a moment when it connects. If the connection is lost, for example after closing the console, it connects again by itself. It gives up after about 7 minutes without success, or if the first connection fails.
+* It looks for known code in the game. If it doesn't find it, the game starts normally without remote input. There is no message.
+* Cartridges with extra DSi features run in DSi mode. Of these, only Pokémon Black, White, Black 2 and White 2 have been tested.
+* Luma3DS has to change Nintendo's program that starts DS games, and it only knows the version from the tested console. If yours has a different one, DS games start normally but without remote input.
+* Games that are started from the SD card need the [nds-bootstrap fork](https://github.com/jsillick/nds-bootstrap/tree/remote-input-no-files). It takes the program from the memory where Luma3DS has put it, so it needs no extra files either. There, HOME on the remote opens the in-game menu.
+
+### Wireless features of DS games
+
+Remote input and the game need the same Wi-Fi hardware, so only one of them can use it. **Local multiplayer, trading, DS Download Play and Nintendo Wi-Fi Connection (also its replacements) don't work** while remote input is on, even if it can't connect. For the game it looks like nobody else is nearby, and Nintendo Wi-Fi Connection shows an error. If the wireless code of a game isn't recognized, the game may show a communication error or disturb remote input.
+
+To use these features, close the game, stop InputRedirection in Rosalina and start the game again.
+
+**Experimental, not tested on a console yet:** Pokémon Diamond, Pearl, Platinum, HeartGold and SoulSilver can use Nintendo Wi-Fi Connection replacements while remote input is on. Their requests for it are answered with the network that remote input is connected to, and their data goes over that connection. For the game it is an open network, so set up one of its connections in its Nintendo WFC settings: search for an access point, pick your network and save it without security, and enter the DNS server of the replacement. Local wireless still doesn't work.
+
+### Tests
+
+The tests run on the PC and need CMake, Python 3 and GCC. They contain nothing from Nintendo and don't need a console. Build Luma3DS first, otherwise one of them is skipped.
+
+```sh
+cmake -S remote_input/tests -B /tmp/remote_input_tests
+cmake --build /tmp/remote_input_tests
+ctest --test-dir /tmp/remote_input_tests --output-on-failure
+```
+
 ## Components
 
 Luma3DS consists of multiple components. While the code style within each component is mostly consistent, these components have been written over many years and may not reflect how maintainers would write new code in new components/projects:
@@ -56,6 +117,7 @@ Luma3DS consists of multiple components. While the code style within each compon
     * **pxi**: Arm11<>Arm9 communication KIP, reimplemented just for the sake of it. Introduced late 2017
     * **sm**: service manager KIP, reimplemented to remove service access control restrictions. Introduced late 2017
     * **pm**: process manager KIP responsible of starting/terminating processes and instructing `loader` to load them. The reimplementation allows for break-on-start GDB feature in Rosalina, as well as lifting FS access control restrictions the proper way. Introduced in 2019
+* **agb_remote_input**, **remote_input** (only in this fork): [remote input in DS and GBA games](#remote-input-in-ds-and-gba-games). The baremetal loader adds them to `TwlBg` and `AgbBg`. `remote_input` contains the Wi-Fi code for both and everything for DS games, `agb_remote_input` is the part for GBA games that runs inside `AgbBg`
 
 ## Maintainers
 
@@ -96,6 +158,8 @@ This software is licensed under the terms of the GPLv3. You can find a copy of t
 
 Files in the GDB stub are instead triple-licensed as MIT or "GPLv2 or any later version", in which case it's specified in the file header. PM, SM, PXI reimplementations are also licensed under MIT.
 
+Parts of `remote_input` are based on DSiWifi, which uses the MIT license, see [remote_input/dsiwifi_license.txt](remote_input/dsiwifi_license.txt). `remote_input/source/arm7/game_wm.c` is based on gen4-wpa, which uses the Apache License 2.0, see [remote_input/gen4wpa_license.txt](remote_input/gen4wpa_license.txt).
+
 ## Credits
 
 Luma3DS would not be what it is without the contributions and constructive feedback of many. We would like to thanks in particular:
@@ -124,3 +188,9 @@ Luma3DS would not be what it is without the contributions and constructive feedb
 | 32 | u32 | flags: bit0 accel valid, bit1 gyro valid |
 
   Motion is injected only while motion packets keep arriving (500 ms timeout), after which the real sensors are used again. It works by hooking the hid module's sensor-read function (pattern-matched; verified against the 11.17.0-50 hid code). If the pattern isn't found, buttons/touch still work and motion is simply ignored. Both the gyroscope and the accelerometer are redirected (two hooks in the hid module, each pattern-matched; if one isn't found the other still works). **Experimental / untested on hardware.**
+The remote input in DS and GBA games of this fork is based on the work of others, too:
+
+* **Max Thomas** for [DSiWifi](https://github.com/shinyquagsire23/dsiwifi): startup of the Wi-Fi chip, message and command formats
+* **[@profi200](https://github.com/profi200)** for [libn3ds](https://github.com/profi200/libn3ds): SDIO controller code
+* **[@devkitPro](https://github.com/devkitPro)** for [calico](https://github.com/devkitPro/calico): reference for the startup of the Wi-Fi chip
+* Much of its code was written with the help of AI (Claude)

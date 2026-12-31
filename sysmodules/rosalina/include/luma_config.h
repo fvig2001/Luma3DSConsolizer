@@ -61,7 +61,7 @@ enum multiOptions
 #define MCUCFG_FLAGS_AUDIO_ROUTING_MASK             (3u << MCUCFG_FLAGS_AUDIO_ROUTING_SHIFT)
 #define MCUCFG_FLAG_TEMPERATURE_IN_FAHRENHEIT       BIT(4)
 #define MCUCFG_FLAG_AUTO_INPUT_REDIRECTION          BIT(5)
-#define MCUCFG_FLAG_AUTO_TITLE_ID_SERVER            BIT(6)
+#define MCUCFG_FLAG_INPUT_REDIRECTION               BIT(6) // Running: restart it after a GBA or DS(i) game. Bit 7 is used by arm9
 
 typedef enum AudioRouting
 {

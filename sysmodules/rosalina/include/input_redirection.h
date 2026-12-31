@@ -48,6 +48,9 @@ Result InputRedirection_DoOrUndoPatches(void);
 /// Starts input redirection (patches + socket thread). Safe to call from any thread.
 /// Returns 0 on success (or if already running).
 Result InputRedirection_Start(void);
+extern bool inputRedirectionDsEnabled;
+void InputRedirection_LoadDsSetting(void);
+void InputRedirection_SetDsSetting(bool enabled);
 
 /// One-shot button press (KEY_* bits: A/B/X/Y/L/R/D-Pad/Start/Select/ZL/ZR)
 Result InputRedirection_PrepareButtonPress(void);
