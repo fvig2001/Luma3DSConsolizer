@@ -77,6 +77,7 @@ Menu miscellaneousMenu = {
         { "Show temperature in Fahrenheit", METHOD, .method = &MiscellaneousMenu_ToggleTemperatureUnit },
         { "Auto-start InputRedirection: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoInputRedirection },
         { "Start Title ID server", METHOD, .method = &MiscellaneousMenu_TitleIdServer },
+        { "Auto-start Title ID server: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoTitleIdServer },
         {},
     }
 };
@@ -416,6 +417,20 @@ void MiscellaneousMenu_UpdateTimeDateNtp(void)
     while(!(waitInput() & KEY_B) && !menuShouldExit);
 }
 
+void MiscellaneousMenu_UpdateTitleIdServerEntries(void)
+{
+    miscellaneousMenu.items[8].title = titleIdServerEnabled ? "Stop Title ID server" : "Start Title ID server";
+    miscellaneousMenu.items[9].title = (lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_TITLE_ID_SERVER) ?
+        "Auto-start Title ID server: ON " : "Auto-start Title ID server: OFF";
+}
+
+void MiscellaneousMenu_ToggleAutoTitleIdServer(void)
+{
+    // Stored in MCU (and backed up to consolizer.bin), takes effect on the next boot
+    LumaConfig_SetMcuConfigFlags(MCUCFG_FLAG_AUTO_TITLE_ID_SERVER, lumaMcuConfig.flags ^ MCUCFG_FLAG_AUTO_TITLE_ID_SERVER);
+    MiscellaneousMenu_UpdateTitleIdServerEntries();
+}
+
 void MiscellaneousMenu_TitleIdServer(void)
 {
     bool wasEnabled = titleIdServerEnabled;
@@ -431,7 +446,7 @@ void MiscellaneousMenu_TitleIdServer(void)
     else
         res = TitleIdServer_Enable();
 
-    miscellaneousMenu.items[8].title = titleIdServerEnabled ? "Stop Title ID server" : "Start Title ID server";
+    MiscellaneousMenu_UpdateTitleIdServerEntries();
 
     do
     {

@@ -271,6 +271,7 @@ int main(void)
     ScreenFiltersMenu_LoadConfig();
     MiscellaneousMenu_UpdateTemperatureUnitEntry();
     MiscellaneousMenu_UpdateAutoInputRedirectionEntry();
+    MiscellaneousMenu_UpdateTitleIdServerEntries();
 
     MyThread *menuThread = menuCreateThread();
     MyThread *taskRunnerThread = taskRunnerCreateThread();

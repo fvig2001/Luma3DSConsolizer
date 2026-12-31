@@ -29,6 +29,8 @@
 #include "utils.h" // for makeArmBranch
 #include "minisoc.h"
 #include "input_redirection.h"
+#include "title_id_server.h"
+#include "menus/miscellaneous.h"
 #include "process_patches.h"
 #include "menus.h"
 #include "memory.h"
@@ -846,6 +848,37 @@ static bool autoStartSystemReady(void)
     return true;
 }
 
+static void autoStartInputRedirection(void);
+
+static bool autoStartTitleIdShouldStop(void)
+{
+    return preTerminationRequested
+        || titleIdServerEnabled
+        || !(lumaMcuConfig.flags & MCUCFG_FLAG_AUTO_TITLE_ID_SERVER);
+}
+
+static void autoStartTitleIdServer(void)
+{
+    while(!autoStartTitleIdShouldStop() && !Wifi__IsConnected())
+        svcSleepThread(AUTOSTART_POLL_NS);
+
+    if(autoStartTitleIdShouldStop())
+        return;
+
+    svcSleepThread(1000 * 1000 * 1000LL); // let the connection get an IP address
+
+    for(u32 attempt = 0; attempt < AUTOSTART_MAX_TRIES && !autoStartTitleIdShouldStop(); attempt++)
+    {
+        if(TitleIdServer_Enable() == 0)
+        {
+            MiscellaneousMenu_UpdateTitleIdServerEntries();
+            return;
+        }
+
+        svcSleepThread(AUTOSTART_RETRY_NS);
+    }
+}
+
 void inputRedirectionAutoStartThreadMain(void)
 {
     // 0) Wait for the system to be up, then make sure the SD backup of the MCU settings is current
@@ -857,6 +890,13 @@ void inputRedirectionAutoStartThreadMain(void)
 
     LumaConfig_SaveConsolizerConfig();
 
+    // Run one after the other, so that the two don't initialize sockets at the same time
+    autoStartInputRedirection();
+    autoStartTitleIdServer();
+}
+
+static void autoStartInputRedirection(void)
+{
     // 1) Wait until wifi is connected
     while(!autoStartShouldStop())
     {

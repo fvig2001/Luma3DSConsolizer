@@ -43,3 +43,6 @@ void MiscellaneousMenu_DumpDspFirm(void);
 void MiscellaneousMenu_UpdateTemperatureUnitEntry(void);
 void MiscellaneousMenu_ToggleTemperatureUnit(void);
 void MiscellaneousMenu_TitleIdServer(void);
+void MiscellaneousMenu_ToggleAutoTitleIdServer(void);
+void MiscellaneousMenu_UpdateTitleIdServerEntries(void);
+void MiscellaneousMenu_ToggleAutoTitleIdServer(void);

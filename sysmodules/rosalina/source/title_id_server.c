@@ -37,6 +37,7 @@ static MyThread titleIdServerThread;
 static u8 CTR_ALIGN(8) titleIdServerThreadStack[0x2000];
 static Handle startedEvent;
 static Result startResult;
+static volatile int enableBusy = 0; // the menu and the auto-start thread can both start the server
 
 static void titleIdServerThreadMain(void)
 {
@@ -121,7 +122,7 @@ Result TitleIdServer_Disable(s64 timeout)
     return MyThread_Join(&titleIdServerThread, timeout);
 }
 
-Result TitleIdServer_Enable(void)
+static Result TitleIdServer_Start(void)
 {
     // Reap a previous thread that may have exited on a socket error
     Result res = TitleIdServer_Disable(5 * 1000 * 1000 * 1000LL);
@@ -143,5 +144,17 @@ Result TitleIdServer_Enable(void)
     }
 
     svcCloseHandle(startedEvent);
+    return res;
+}
+
+Result TitleIdServer_Enable(void)
+{
+    if (titleIdServerEnabled)
+        return 0;
+    if (__sync_lock_test_and_set(&enableBusy, 1))
+        return -1;
+
+    Result res = TitleIdServer_Start();
+    __sync_lock_release(&enableBusy);
     return res;
 }

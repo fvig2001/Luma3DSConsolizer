@@ -50,6 +50,7 @@
 #define MCUCFG_FLAGS_AUDIO_ROUTING_MASK             (3u << MCUCFG_FLAGS_AUDIO_ROUTING_SHIFT)
 #define MCUCFG_FLAG_TEMPERATURE_IN_FAHRENHEIT       (1u << 4)
 #define MCUCFG_FLAG_AUTO_INPUT_REDIRECTION          (1u << 5)
+#define MCUCFG_FLAG_AUTO_TITLE_ID_SERVER            (1u << 6)
 
 #define MCUCFG_UNSET_PERCENTAGE_OVERRIDE            0xFF // disabled and not set
 
