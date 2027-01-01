@@ -27,9 +27,9 @@
 #define CONNECT_LINES   (200u) // Of 263. The rest is for the game.
 #define CONNECT_FRAMES  (900u)
 #define RECONNECT_TRIES (10u)  // Takes about 7 minutes because the core waits longer after each one.
-#define KEY_LINES       (20u)  // Only used if many packets are waiting.
+#define KEY_LINES       (60u)  // Only used if many packets are waiting.
 #define KEY_LAST_LINE   (165u) // So we never run in the VBlank. The game updates its graphics there.
-#define VBLANK_LINES    (6u)   // If the game doesn't read its buttons often enough.
+#define VBLANK_LINES    (30u)  // If the game doesn't read its buttons often enough.
 #define MENU_LINES      (100u) // The game is paused so there is more time than usual.
 #define MENU_DELAY      (30u)  // Frames. So pressing HOME twice by accident doesn't leave the game.
 #define MENU_TIMEOUT    (180u) // Frames. Don't open the menu much later than expected. Saving takes 60.
@@ -537,7 +537,7 @@ static void newVblank(void)
 			refuseWfc();
 			dsrTpCheck();
 			checkRadioSwitch();
-			if(dsrFrame - g_hostStatus.lastRun > 2)
+			if(dsrFrame - g_hostStatus.lastRun > 1)
 			{
 				runCore(VBLANK_LINES);
 				g_hostStatus.vblankRuns++;

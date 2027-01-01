@@ -49,6 +49,9 @@ static u32 g_tapFrame = 0;
 static u32 g_lastTouch = 0;   // Same for the touch screen.
 static u32 g_touchFrame = 0;
 static u32 g_touch = 0;
+static u32 g_releaseFrame = 0;  // When the pen was last lifted.
+static u32 g_liftFrame = 0;     // Report no touch for 2 frames from here.
+static bool g_lift = false;
 static u32 g_packets = 0;
 static u32 g_timeLeft = 0;
 static u8 g_special = 0;
@@ -91,10 +94,24 @@ void inputRedirectionHandle(const u8 *const data, const u32 size)
 	g_pressed |= cpadToDpad((u32)data[10]<<16 | (u32)data[9]<<8 | data[8]);
 	const u32 oldTouch = g_touch;
 	g_touch    = (u32)data[7]<<24 | (u32)data[6]<<16 | (u32)data[5]<<8 | data[4];
-	if((g_touch & TOUCH_PRESSED) == 0) g_touch = 0;
+	if((g_touch & TOUCH_PRESSED) == 0)
+	{
+		g_touch = 0;
+		if(oldTouch != 0) g_releaseFrame = g_shared.frames;
+	}
 	else
 	{
-		if(oldTouch == 0) g_touchFrame = g_shared.frames;
+		if(oldTouch == 0)
+		{
+			g_touchFrame = g_shared.frames;
+			// Pressed again before the game could see the lift, for example when packets arrive in a burst.
+			// Without this 2 strokes become 1.
+			if(g_lastTouch != 0 && g_shared.frames - g_releaseFrame < 2)
+			{
+				g_lift      = true;
+				g_liftFrame = g_shared.frames;
+			}
+		}
 		g_lastTouch = g_touch;
 	}
 	g_timeLeft = TIMEOUT_MS;
@@ -115,6 +132,7 @@ void inputRedirectionNewFrame(void)
 {
 	if(g_shared.frames - g_tapFrame >= 2) g_tapped = 0;
 	if(g_touch == 0 && g_shared.frames - g_touchFrame >= 3) g_lastTouch = 0; // Games want to see it twice.
+	if(g_lift && g_shared.frames - g_liftFrame >= 2) g_lift = false;
 }
 
 void inputRedirectionTick(const u32 ms)
@@ -130,6 +148,8 @@ u16 inputRedirectionGetPressed(void)
 
 u32 inputRedirectionGetTouch(void)
 {
+	if(g_lift) return 0;
+
 	return (g_touch == 0 ? g_lastTouch : g_touch);
 }
 
@@ -160,6 +180,7 @@ void inputRedirectionReset(void)
 	g_tapped       = 0;
 	g_touch        = 0;
 	g_lastTouch    = 0;
+	g_lift         = false;
 	g_timeLeft     = 0;
 	// Keep g_special. A button held during a short interruption must not count as pressed again.
 	g_homePressed  = false;
