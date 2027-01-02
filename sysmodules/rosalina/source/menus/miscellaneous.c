@@ -39,7 +39,7 @@
 #include "plugin.h"
 #include "process_patches.h"
 #include "title_id_server.h"
-
+#include "camera_inject.h"
 typedef struct DspFirmSegmentHeader {
     u32 offset;
     u32 loadAddrHalfwords;
@@ -79,6 +79,8 @@ Menu miscellaneousMenu = {
         { "Start Title ID server", METHOD, .method = &MiscellaneousMenu_TitleIdServer },
         { "Auto-start Title ID server: OFF", METHOD, .method = &MiscellaneousMenu_ToggleAutoTitleIdServer },
         { "InputRedirection in DS mode: ON ", METHOD, .method = &MiscellaneousMenu_ToggleDsInputRedirection },
+		{ "Load camera image from SD", METHOD, .method = &CameraInject_MenuLoad },
+        { "Use the real camera", METHOD, .method = &CameraInject_MenuDisable },
         {},
     }
 };
